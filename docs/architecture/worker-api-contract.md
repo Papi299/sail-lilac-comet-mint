@@ -1145,3 +1145,57 @@ retrying poller) and shows what the Worker answers; it never sends
 short note and the entry removed. Unreachable: "Checking on your download" with
 the usual reconnect / Retry status. Starting over, a new analysis, a new job,
 locking, and a load without private access all clear the entry.
+
+### Browser download history and pre-download sizes (`VIDEOFETCH-DOWNLOAD-HISTORY-CONTROLS-AND-SIZE-UX-001`)
+
+Browser-only: nothing here sends a request, and no Worker, control-plane,
+database or R2 state changes. "This browser" means this browser profile's
+storage for the site; private windows, other profiles and other browsers each
+have their own.
+
+**Download history.** `localStorage["videofetch:history"]` keeps at most eight
+entries, newest first, in the unchanged `HistoryItem` format. Each entry has a
+Remove control. "Clear history" asks first ("Clear download history?") and then
+removes every entry. Neither action touches a downloaded file, a running job,
+the tab's reattachment record, the ready link a page is showing, or anything
+VideoFetch keeps on its servers. Other open tabs follow through the `storage`
+event. A tab restored from the back/forward cache, or shown again, re-reads the
+list.
+
+A job's outcome is written at most once. LD-4b keeps a tab's job id after the
+job ends, so a reload, a duplicated or restored tab, Retry status, or React's
+development double effects show the same ended job again, for as long as the
+Worker still answers for it (at most 55 minutes after it ended). Two id lists,
+each capped at 200 keys (oldest first out), keep such a job out of the history
+once its entry has gone:
+
+- `videofetch:history-removed:v1` lists the jobs the person removed or cleared.
+  Only Remove and Clear write it. Every read hides these jobs, and the next
+  history write deletes any that a stale tab wrote back.
+- `videofetch:history-evicted:v1` lists the jobs the eight-entry limit pushed
+  out. Only recording writes it.
+
+Both are `{"v":1,"keys":[…]}`. A key is an opaque 64-bit FNV-1a fingerprint of
+the job id (16 hex digits). It cannot be turned back into an id, a title or a
+URL, but it does match an id someone already holds. Nothing else about a
+removed job is kept: its entry, title and thumbnail are deleted from storage. A
+job that was still running when the history was cleared is recorded when it
+ends. No browser or Worker clock is compared.
+
+localStorage has no cross-tab transactions. Every change re-reads storage
+first, so a tab's old copy of the list can never put a removed entry back. Two
+writes in different tabs within the browser's propagation delay (milliseconds)
+can still race, and the last write wins. Clear history keeps the capped id
+lists, which reveal roughly how many downloads this browser recorded.
+
+**Recent links.** `sessionStorage["videofetch:recent-urls"]` holds this tab's
+recently entered links (at most five). "Clear recent links", under the field,
+removes that key only. The typed link and the download history stay.
+
+**Pre-download size.** The format selector shows a preset's or format's
+`fileSize` only when it is a positive whole number of bytes ("Estimated size:
+46 MB", and ` · 46 MB` after an option's label, in Simple and Advanced mode
+alike). Otherwise it shows "Estimated size: unavailable", never a dash or
+0 B. No size is computed, requested or derived in the browser. The value is
+the size the analysis reported (the `fileSize` rules above), not a promise of
+the delivered file's size.

@@ -20,17 +20,22 @@ import {
   analyzeVideo,
   cancelDownload,
   getJobStatus,
-  loadHistory,
   rememberUrl,
-  saveHistoryItem,
   startDownload,
   type HistoryItem,
 } from "@/lib/client-api";
+import {
+  clearHistory,
+  isHistoryStorageEvent,
+  readHistory,
+  recordFinishedJob,
+  removeHistoryItem,
+} from "@/lib/download-history";
+import { HISTORY_CLEAR_FAILED, HISTORY_REMOVE_FAILED } from "@/lib/download-history-ui";
 import { hasDownloadOptions, initialSelectionId } from "@/lib/download-options";
 import {
   downloaderReducer,
   finishedJobForHistory,
-  historyEntryForJob,
   initialDownloaderState,
   startStatusPollSession,
   statusPollTarget,
@@ -42,6 +47,15 @@ import { errorCardHeading, jobOutcomeRetry } from "@/lib/job-failure-ui";
 import type { VideoMetadata } from "@/types/media";
 
 export const Route = createFileRoute("/")({ component: Home });
+
+/**
+ * The history to show now, or null when this browser's storage cannot be read
+ * at all — the page then keeps showing what it has (see download-history).
+ */
+function storedHistory(): HistoryItem[] | null {
+  const read = readHistory();
+  return read.kind === "ok" ? read.items : null;
+}
 
 function Home() {
   return (
@@ -64,8 +78,35 @@ function Downloader() {
   const stateRef = useRef<DownloaderState>(state);
   const cancelRef = useRef<CancelController | null>(null);
 
+  // VIDEOFETCH-DOWNLOAD-HISTORY-CONTROLS-AND-SIZE-UX-001: the history lives in
+  // this browser's localStorage, shared by its tabs. This page reads it after
+  // hydration, and again whenever another tab changes it (the `storage` event
+  // fires in the OTHER tabs only) or this page may have missed that (restored
+  // from the back/forward cache, or shown again). Events only refresh what is
+  // shown; what may be recorded is decided by storage alone.
   useEffect(() => {
-    setHistory(loadHistory());
+    const refresh = () => {
+      const items = storedHistory();
+      if (items) setHistory(items);
+    };
+    refresh();
+    const onStorage = (event: StorageEvent) => {
+      if (isHistoryStorageEvent(event)) refresh();
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) refresh();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("pageshow", onPageShow);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("pageshow", onPageShow);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, []);
 
   useEffect(() => {
@@ -133,14 +174,34 @@ function Downloader() {
   const finishedJob = finishedJobForHistory(state);
   useEffect(() => {
     if (!finishedJob) return;
-    // LD-4b: a reload that finds an ended job shows it again; its history
-    // entry already says how it ended, so it is not rewritten.
-    const recorded = loadHistory().some(
-      (item) => item.jobId === finishedJob.jobId && item.status === finishedJob.status,
-    );
-    if (!recorded) saveHistoryItem(historyEntryForJob(finishedJob, videoRef.current, Date.now()));
-    setHistory(loadHistory());
+    // Once per job, in any tab. LD-4b: a reload that finds an ended job shows
+    // it again, so this runs again for it — and so does a duplicated or
+    // restored tab, a Retry status, or React running effects twice. Its entry
+    // is never rewritten, and a job whose entry the person removed or cleared
+    // (or that the eight-entry limit pushed out) is never written back.
+    recordFinishedJob(finishedJob, videoRef.current, Date.now());
+    const items = storedHistory();
+    if (items) setHistory(items);
   }, [finishedJob]);
+
+  // Removing or clearing changes this browser's list only: no request is
+  // sent, and the job shown on this page — its card, its download link, the
+  // tab's reattachment record — is left exactly as it is.
+  function removeFromHistory(jobId: string): boolean {
+    const { ok } = removeHistoryItem(jobId);
+    const items = storedHistory();
+    if (items) setHistory(items);
+    if (!ok) toast.error(HISTORY_REMOVE_FAILED);
+    return ok;
+  }
+
+  function clearAllHistory(): boolean {
+    const { ok } = clearHistory(history.map((item) => item.jobId));
+    const items = storedHistory();
+    if (items) setHistory(items);
+    if (!ok) toast.error(HISTORY_CLEAR_FAILED);
+    return ok;
+  }
 
   async function handleAnalyze(nextUrl: string) {
     setUrl(nextUrl);
@@ -320,7 +381,7 @@ function Downloader() {
           </Card>
         ) : null}
 
-        <DownloadHistory items={history} />
+        <DownloadHistory items={history} onRemove={removeFromHistory} onClear={clearAllHistory} />
       </div>
     </div>
   );

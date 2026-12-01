@@ -4,13 +4,13 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { SourceQualityNotice } from "@/components/video/source-quality-notice";
+import { estimatedSizeText, selectedFileSize } from "@/lib/estimated-size";
 import {
+  advancedOptions,
   isAdvancedAvailable,
   presentSourceQuality,
-  presetDisplayLabel,
   qualityOptions,
 } from "@/lib/source-quality-ui";
-import { formatBytes } from "@/lib/utils";
 import type { VideoMetadata } from "@/types/media";
 
 type Props = {
@@ -34,11 +34,12 @@ export function FormatSelector({
 }: Props) {
   const selectedPreset = video.presets.find((p) => p.id === selectedId);
   const selectedFormat = video.formats.find((f) => f.id === selectedId);
-  const size = selectedPreset?.fileSize ?? selectedFormat?.fileSize ?? null;
+  // Only a size the analysis reported for the CURRENT selection; never 0 B.
+  const size = selectedFileSize(video, selectedId);
   const container = selectedPreset?.container ?? selectedFormat?.container ?? "mp4";
   const codec = selectedPreset?.videoCodec ?? selectedFormat?.videoCodec;
   const audio = selectedPreset?.audioCodec ?? selectedFormat?.audioCodec;
-  const advancedGroups = useMemo(() => groupAdvanced(video), [video]);
+  const advanced = useMemo(() => advancedOptions(video), [video]);
   const options = useMemo(() => qualityOptions(video), [video]);
   const quality = useMemo(() => presentSourceQuality(video), [video]);
   // No raw format list means Advanced has nothing to show, whatever the switch
@@ -103,25 +104,11 @@ export function FormatSelector({
               <SelectValue placeholder="Select format" />
             </SelectTrigger>
             <SelectContent>
-              {video.presets
-                .filter((p) => p.id === "preset:best" || p.id === "preset:mp3")
-                .map((preset) => (
-                  <SelectItem key={preset.id} value={preset.id}>
-                    {presetDisplayLabel(preset, video)}
-                  </SelectItem>
-                ))}
-              {advancedGroups.map((group) =>
-                group.formats.map((format) => (
-                  <SelectItem key={format.id} value={format.id}>
-                    {group.label} · {format.container.toUpperCase()}
-                    {format.fps ? ` ${Math.round(format.fps)}fps` : ""}
-                    {format.videoCodec ? ` · ${format.videoCodec}` : ""}
-                    {format.audioCodec ? ` / ${format.audioCodec}` : ""}
-                    {format.hasVideo && !format.hasAudio ? " · video only" : ""}
-                    {format.fileSize ? ` · ${formatBytes(format.fileSize)}` : ""}
-                  </SelectItem>
-                )),
-              )}
+              {advanced.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
             </SelectContent>
           </Select>
         </div>
@@ -130,8 +117,11 @@ export function FormatSelector({
       {quality?.notice ? <SourceQualityNotice notice={quality.notice} /> : null}
 
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        {/* A size the source reported is an estimate (the file can differ); an
+            option without one says so rather than showing a dash or 0 B. */}
         <div className="text-sm text-muted-foreground">
-          Estimated size: <span className="text-foreground">{formatBytes(size)}</span>
+          Estimated size:{" "}
+          <span className={size === null ? undefined : "text-foreground"}>{estimatedSizeText(size)}</span>
         </div>
         <Button className="w-full sm:w-auto" onClick={onDownload} disabled={downloading || !selectedId}>
           {downloading ? "Starting..." : "Download"}
@@ -139,14 +129,4 @@ export function FormatSelector({
       </div>
     </div>
   );
-}
-
-function groupAdvanced(video: VideoMetadata) {
-  const order = ["2160p", "1440p", "1080p", "720p", "480p", "360p", "240p", "144p", "audio", "unknown"];
-  const groups: { label: string; formats: VideoMetadata["formats"] }[] = [];
-  for (const key of order) {
-    const formats = video.formats.filter((f) => f.resolution === key);
-    if (formats.length) groups.push({ label: key === "audio" ? "Audio" : key, formats });
-  }
-  return groups;
 }

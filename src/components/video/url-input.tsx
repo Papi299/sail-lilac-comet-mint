@@ -1,10 +1,21 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ClipboardPaste, Loader2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { extractDomain, validatePublicHttpUrl } from "@/lib/validation/url";
 import { SAMPLE_VIDEO_URL } from "@/lib/sample-url";
-import { loadRecentUrls } from "@/lib/client-api";
+import { clearRecentUrls, loadRecentUrls } from "@/lib/client-api";
+
+/**
+ * VIDEOFETCH-DOWNLOAD-HISTORY-CONTROLS-AND-SIZE-UX-001: the recently entered
+ * links (kept in this tab's session storage by client-api) can be cleared from the row under the
+ * field. Only that list is cleared: the typed link, the download history and
+ * any download stay as they are.
+ */
+export const CLEAR_RECENT_LINKS_LABEL = "Clear recent links";
+export const RECENT_LINKS_CLEARED_STATUS = "Recent links cleared.";
+export const RECENT_LINKS_CLEAR_FAILED = "We couldn't clear recent links in this browser.";
+const ANNOUNCEMENT_MS = 5_000;
 
 type Props = {
   value: string;
@@ -18,10 +29,31 @@ export function UrlInput({ value, onChange, onSubmit, loading, disabled }: Props
   const [error, setError] = useState<string | null>(null);
   const [recent, setRecent] = useState<string[]>([]);
   const [focused, setFocused] = useState(false);
+  const [status, setStatus] = useState("");
+  const sampleButton = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     setRecent(loadRecentUrls());
   }, []);
+
+  // A live region announces changes only: empty it after a while, so the same
+  // message said again later is announced again.
+  useEffect(() => {
+    if (!status) return;
+    const timer = setTimeout(() => setStatus(""), ANNOUNCEMENT_MS);
+    return () => clearTimeout(timer);
+  }, [status]);
+
+  function clearRecent(button: HTMLButtonElement) {
+    const hadFocus = typeof document !== "undefined" && document.activeElement === button;
+    const cleared = clearRecentUrls();
+    // What storage now holds, whatever happened.
+    setRecent(loadRecentUrls());
+    setStatus(cleared ? RECENT_LINKS_CLEARED_STATUS : RECENT_LINKS_CLEAR_FAILED);
+    if (!cleared) setError(RECENT_LINKS_CLEAR_FAILED);
+    // The control disappears with the list; keyboard focus stays in this row.
+    if (cleared && hadFocus) sampleButton.current?.focus();
+  }
 
   const detected = useMemo(() => {
     const check = validatePublicHttpUrl(value);
@@ -38,6 +70,8 @@ export function UrlInput({ value, onChange, onSubmit, loading, disabled }: Props
     }
     setError(null);
     onSubmit(check.url);
+    // The page remembers a submitted link; show the list as it is now.
+    setRecent(loadRecentUrls());
   }
 
   async function paste() {
@@ -63,7 +97,10 @@ export function UrlInput({ value, onChange, onSubmit, loading, disabled }: Props
                 onChange(e.target.value);
                 if (error) setError(null);
               }}
-              onFocus={() => setFocused(true)}
+              onFocus={() => {
+                setRecent(loadRecentUrls());
+                setFocused(true);
+              }}
               onBlur={() => setTimeout(() => setFocused(false), 150)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
@@ -128,18 +165,35 @@ export function UrlInput({ value, onChange, onSubmit, loading, disabled }: Props
             <span className="hidden sm:inline">Works with direct media files and many public video pages.</span>
           )}
         </p>
-        <button
-          type="button"
-          className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-          onClick={() => {
-            onChange(SAMPLE_VIDEO_URL);
-            setError(null);
-            onSubmit(SAMPLE_VIDEO_URL);
-          }}
-        >
-          Try a sample clip
-        </button>
+        <div className="flex items-center gap-4">
+          {recent.length > 0 ? (
+            <button
+              type="button"
+              className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={(e) => clearRecent(e.currentTarget)}
+            >
+              {CLEAR_RECENT_LINKS_LABEL}
+            </button>
+          ) : null}
+          <button
+            ref={sampleButton}
+            type="button"
+            className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+            onClick={() => {
+              onChange(SAMPLE_VIDEO_URL);
+              setError(null);
+              onSubmit(SAMPLE_VIDEO_URL);
+              setRecent(loadRecentUrls());
+            }}
+          >
+            Try a sample clip
+          </button>
+        </div>
       </div>
+      <p role="status" aria-live="polite" className="sr-only">
+        {status}
+      </p>
       {focused && recent.length > 0 ? (
         <div className="rounded-xl bg-card px-3 py-2 shadow-[var(--shadow-border)]">
           <p className="px-1 pb-1 text-xs text-muted-foreground">Recent</p>
