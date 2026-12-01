@@ -1196,9 +1196,10 @@ at the clear has no entry and is recorded when it ends.
   can read, write or check an older copy).
 - *incomplete*: committed (the entry has left the list and cannot be recorded
   again), but an older build's copy of its details (below) could not be
-  deleted. The section then says "Details of some downloads removed from this
-  list are still stored in this browser." and offers "Delete leftover
-  details"; a reload keeps saying so until they are deleted.
+  deleted, or could not be read right after the commit to check. The section
+  then says "Details of some downloads removed from this list may still be
+  stored in this browser." and offers "Delete leftover details"; a reload keeps
+  saying so until they are deleted (while localStorage can be read: below).
 - *failed*: the transaction did not commit, so nothing changed. A Remove keeps
   the entry (and a toast says so); the Clear dialog stays open with the reason.
   Remove, Clear and "Delete leftover details" also fail, changing nothing, while
@@ -1216,22 +1217,26 @@ for at most `FILE_EXPIRATION_MINUTES` (at most 55 minutes) after it ended,
 then `EXPIRED` or `NOT_FOUND`, which is never recorded, and a job is retired
 only after it was recorded. Fingerprints are kept in two generations: a change
 made when the current generation is 24 hours old by this browser's clock
-makes it the earlier one and drops the one before. Each fingerprint is
-therefore kept for at least 24 hours of browser-clock time, then dropped; one
-whose job's details an older build's copy still holds is kept as long as they
-are (so that copy can never list it again). A clock that went back delays the
-next rotation until it has caught up, and nothing rotates while the older key
-cannot be read (or localStorage does not exist): both only keep fingerprints
-longer. Each generation holds at most 5,000 (oldest out first), so storage stays
-bounded.
+makes it the earlier one and drops the one before. A fingerprint is therefore
+dropped only by a change whose browser time is 24 hours or more after that of a
+change made after it was retired (the rotation that moved it into the earlier
+generation): with a clock that is not changed, 24 hours after it was retired at
+the earliest. One whose job's details an older build's copy still holds
+is kept as long as they are (so that copy can never list it again). A clock that
+went back (a generation starting in the future) merges the two generations into
+one that starts then, which drops nothing (beyond the count below). Nothing
+rotates while the older key cannot be read, or where localStorage does not
+exist: fingerprints then leave by the count only. Each generation holds at most
+5,000 (oldest out first), so storage stays bounded.
 Only the browser's clock is read, and only against itself. A fingerprint can be
-dropped while it may still matter only if more than 5,000 entries leave this
-browser's list within about an hour, or the browser's clock jumps forward by 24
-hours or more within that hour (one jump is enough when a rotation has just
-moved the fingerprint into the earlier generation). For scale: the control
-plane accepts at most `max(8, floor(RATE_LIMIT / 2))` new jobs a minute (10 at
-the default) per instance; that limit is process-local, so it scales with the
-number of instances.
+dropped while it may still matter only if 5,000 or more other fingerprints are
+retired after it within that hour, or two changes made within that hour read
+browser times 24 hours or more apart: the clock gaining more than 23 hours on
+real time within the hour, in one jump or several (correcting a clock that was
+behind counts). For scale: the control plane accepts at most
+`max(8, floor(RATE_LIMIT / 2))` new jobs a minute (10 at the default) per
+instance; that limit is process-local, so it scales with the number of
+instances.
 
 **Older builds.** Builds before this one keep the history in
 `localStorage["videofetch:history"]` (`HistoryItem[]`). A change or refresh
@@ -1260,9 +1265,12 @@ Events never decide what is stored; the transaction does.
 or holds a record of an unknown format (a newer build), the history is
 unavailable: nothing is shown or recorded, Remove and Clear report failure, and
 nothing falls back to localStorage. An older build's copy is left as it is.
-While localStorage refuses reads, a refresh keeps what the page shows (whether
-details are left there cannot be told); where it does not exist at all, no page
-of the site can read or check an older copy.
+While localStorage refuses reads, the list is still shown and ended jobs are
+still recorded (nothing is imported and no fingerprint rotates away), but
+whether an older copy holds details of removed jobs cannot be told: a page
+keeps the notice as it showed it, and a page loaded in that state shows none
+until the key can be read again. Where localStorage does not exist at all, no
+page of the site can read or check an older copy.
 
 **Recent links.** `sessionStorage["videofetch:recent-urls"]` holds this tab's
 recently entered links (at most five). "Clear recent links", under the field,

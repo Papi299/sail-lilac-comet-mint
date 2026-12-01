@@ -44,9 +44,10 @@ import {
  *
  * Every change is reported only once it is known (001B): "done" (the list and
  * the stored details are gone), "incomplete" (gone from the list for good, but
- * an older version's copy of some details is left — the section then offers
- * "Delete leftover details") or "failed" (nothing changed: the entry stays; the
- * clear dialog stays open with the reason, to try again or cancel).
+ * an older version's copy of some details is left, or could not be checked —
+ * the section then offers "Delete leftover details") or "failed" (nothing
+ * changed: the entry stays; the clear dialog stays open with the reason, to try
+ * again or cancel).
  *
  * A page that loads with no history shows no section, as before. Once the
  * section has been shown on this page (entries, or details left over), emptying
@@ -69,7 +70,7 @@ type FocusIntent =
 
 type Props = {
   items: HistoryItem[];
-  /** Details of entries that left the list are still stored where an older version keeps its history. */
+  /** Details of entries that left the list may still be stored where an older version keeps its history. */
   residue: boolean;
   onRemove: (jobId: string) => Promise<HistoryChangeKind>;
   onClear: () => Promise<HistoryChangeKind>;
@@ -128,6 +129,8 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
     if (intent === null) return;
     if (intent.kind === "row" && items.some((item) => item.jobId === intent.jobId)) return;
     focusIntent.current = null;
+    // The control the person used is still on the page: focus stays with it.
+    if (intent.kind === "section" && intent.from?.isConnected) return;
     if (!focusIsFree(intent.from)) return;
     if (intent.kind === "section") {
       (emptyLine.current ?? heading.current)?.focus();
@@ -138,9 +141,27 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
     else removeButtons.current[next]?.focus();
   }, [items, residue, focusTick]);
 
-  /** An intent set after an await: never replaces a keyboard removal still waiting, and is settled at the next render. */
+  // Focus the person (or anything else) moves to another element cancels the
+  // move still waiting: an answer that arrives later never takes focus back.
+  // Focus lost with a removed control fires no `focusin`, so that case is left
+  // to `focusIsFree`.
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const intent = focusIntent.current;
+      if (intent !== null && event.target !== intent.from) focusIntent.current = null;
+    };
+    document.addEventListener("focusin", onFocusIn, true);
+    return () => document.removeEventListener("focusin", onFocusIn, true);
+  }, []);
+
+  /**
+   * An intent set after an await, settled at the next render. It never
+   * replaces a keyboard removal still waiting while focus is on that removal's
+   * control.
+   */
   function focusSectionAfter(from: HTMLElement | null) {
-    if (focusIntent.current?.kind === "row") return;
+    const waiting = focusIntent.current;
+    if (waiting?.kind === "row" && typeof document !== "undefined" && document.activeElement === waiting.from) return;
     focusIntent.current = { kind: "section", from };
     setFocusTick((tick) => tick + 1);
   }
@@ -192,9 +213,9 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
       announce(kind === "done" ? HISTORY_CLEARED_STATUS : HISTORY_CLEARED_INCOMPLETE_STATUS);
       if (confirmOpenRef.current) setDialogOpen(false);
       else {
-        // Cancelled while it ran: focus went back to "Clear history", which
-        // the emptied list no longer has. Only from there (or from nowhere)
-        // is it moved — never from where the person has put it since.
+        // Cancelled while it ran: focus went back to "Clear history". Once the
+        // emptied list no longer has it, focus is moved from there (or from
+        // nowhere) — never from where the person has put it since.
         focusSectionAfter(clearTrigger.current);
       }
     } finally {

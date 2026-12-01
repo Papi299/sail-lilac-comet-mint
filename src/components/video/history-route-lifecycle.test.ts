@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { fileURLToPath } from "node:url";
-import { act, createElement, StrictMode, type ComponentType } from "react";
+import { act, createElement, StrictMode, useState, type ComponentType } from "react";
 import type { Root } from "react-dom/client";
 import ts from "typescript";
 import { ACTIVE_JOB_STORAGE_KEY, writeActiveJob } from "@/lib/active-job-storage";
@@ -30,6 +30,7 @@ import {
   HISTORY_CLEARED_INCOMPLETE_STATUS,
   HISTORY_CLEARED_STATUS,
   HISTORY_EMPTY,
+  HISTORY_HEADING,
   HISTORY_REMOVE_FAILED,
   HISTORY_RESIDUE_ACTION,
   HISTORY_RESIDUE_DELETED_STATUS,
@@ -40,6 +41,7 @@ import {
 } from "@/lib/download-history-ui";
 import { historyEntryForJob } from "@/lib/downloader-state";
 import { polledJob } from "@/lib/job-status-poll.fixtures";
+import type { HistoryChangeKind } from "./history.tsx";
 
 /**
  * VIDEOFETCH-DOWNLOAD-HISTORY-CONTROLS-AND-SIZE-UX-001 (B) — the download
@@ -434,6 +436,30 @@ FakeNode.prototype.removeChild = function (this: FakeNode, child: FakeNode): Fak
   if (isInside(fakeDocument.activeElement, child)) fakeDocument.activeElement = fakeDocument.body;
   return removed;
 };
+// Also modelled (review 3): `isConnected`, and the `focusin` a browser fires when focus moves to another element,
+// delivered here to the document's own listeners (the history section listens there; React's listeners on the root
+// are not called, as before). Focus lost with a removed element fires nothing, as in browsers.
+function inDocument(node: FakeNode): boolean {
+  let at = node;
+  while (at.parentNode !== null) {
+    if (!at.parentNode.childNodes.includes(at)) return false;
+    at = at.parentNode;
+  }
+  return at === fakeDocument;
+}
+Object.defineProperty(FakeNode.prototype, "isConnected", {
+  get(this: FakeNode): boolean {
+    return inDocument(this);
+  },
+});
+FakeElement.prototype.focus = function (this: FakeElement): void {
+  if (fakeDocument.activeElement === this || !inDocument(this)) return;
+  fakeDocument.activeElement = this;
+  const event = { type: "focusin", target: this, bubbles: true };
+  for (const capture of [true, false]) {
+    for (const entry of [...fakeDocument.listeners]) if (entry.type === "focusin" && entry.capture === capture) entry.listener(event);
+  }
+};
 Object.defineProperty(globalThis, "sessionStorage", { value: tabSession, configurable: true, writable: true });
 Object.defineProperty(globalThis, "localStorage", { get: () => fakeWindow.localStorage, configurable: true });
 
@@ -757,6 +783,47 @@ async function press(page: Page, target: FakeElement): Promise<void> {
   await click(page, target, { focus: true, detail: 0 });
 }
 
+/**
+ * Enter on a control, as a browser delivers it: focus, `keydown` to React's listeners on the root, then — unless that
+ * keydown was prevented — the click it makes (detail 0). `repeat`: a held key's repeated keydown.
+ */
+async function keyPress(page: Page, target: FakeElement, options: { repeat?: boolean } = {}): Promise<{ clicked: boolean }> {
+  target.focus();
+  const keydown = {
+    type: "keydown",
+    target,
+    srcElement: target,
+    bubbles: true,
+    cancelable: true,
+    defaultPrevented: false,
+    isTrusted: true,
+    timeStamp: Date.now(),
+    key: "Enter",
+    code: "Enter",
+    keyCode: 13,
+    which: 13,
+    charCode: 0,
+    repeat: options.repeat ?? false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    stopPropagation(): void {
+      // React propagates through its own tree.
+    },
+  };
+  await act(async () => {
+    for (const capture of [true, false]) {
+      for (const entry of page.container.listeners) {
+        if (entry.type === "keydown" && entry.capture === capture) entry.listener(keydown);
+      }
+    }
+    await pause(0);
+  });
+  if (keydown.defaultPrevented) return { clicked: false };
+  await click(page, target, { detail: 0 });
+  return { clicked: true };
+}
+
 const activeLabel = () => {
   const active = fakeDocument.activeElement;
   return active === fakeDocument.body ? "BODY" : (active?.getAttribute("aria-label") ?? active?.textContent ?? null);
@@ -875,6 +942,7 @@ afterEach(async () => {
   localBlocked = false;
   delete (fakeDocument as unknown as { visibilityState?: string }).visibilityState;
   assert.equal(windowListeners.filter((e) => e.type === "storage").length, 0, "every page removed its listeners");
+  assert.equal(fakeDocument.listeners.filter((e) => e.type === "focusin").length, 0, "and its focus listener");
 });
 
 // ----------------------------------------------------------------------------
@@ -1294,6 +1362,175 @@ describe("where focus goes (review findings F5, F6)", () => {
   }
 });
 
+// ----------------------------------------------------------------------------
+// Review 3: the history section alone, its answers held until the test releases them, in any order — orders the store
+// makes rare (or that need another tab's timing) are then checked directly. As on the page, a change's view is shown,
+// then its outcome returned to the section.
+
+const { DownloadHistory } = await import("./history.tsx");
+
+type ShownView = { items: HistoryItem[]; residue: boolean };
+type HeldAnswer = { release: (kind: HistoryChangeKind, view?: ShownView) => Promise<void> };
+
+function sectionWithHeldAnswers(initial: ShownView) {
+  let setShown!: (view: ShownView) => void;
+  const held = { remove: new Map<string, HeldAnswer>(), clear: [] as HeldAnswer[], residue: [] as HeldAnswer[] };
+  const hold = (keep: (answer: HeldAnswer) => void) =>
+    new Promise<HistoryChangeKind>((resolve) => {
+      keep({
+        release: async (kind, view) => {
+          await act(async () => {
+            if (view) setShown(view);
+            resolve(kind);
+            await pause(1);
+          });
+        },
+      });
+    });
+  function Host() {
+    const [view, setView] = useState(initial);
+    setShown = setView;
+    return createElement(DownloadHistory, {
+      items: view.items,
+      residue: view.residue,
+      onRemove: (jobId: string) => hold((answer) => held.remove.set(jobId, answer)),
+      onClear: () => hold((answer) => held.clear.push(answer)),
+      onDeleteResidue: () => hold((answer) => held.residue.push(answer)),
+    });
+  }
+  const show = (view: ShownView) =>
+    act(async () => {
+      setShown(view);
+      await pause(1);
+    });
+  return { Host, held, show };
+}
+
+async function mountSection(Host: ComponentType): Promise<Page> {
+  const container = fakeDocument.createElement("div");
+  fakeDocument.body.appendChild(container);
+  const root = createRoot(container as unknown as Element);
+  mounted.add(root);
+  await act(async () => {
+    root.render(createElement(Host));
+  });
+  return {
+    container,
+    text: () => container.textContent,
+    unmount: async () => {
+      await act(async () => {
+        root.unmount();
+      });
+      mounted.delete(root);
+      fakeDocument.body.removeChild(container);
+    },
+  };
+}
+
+/** Opens the clear dialog, confirms (its answer is held), cancels; focus is back on "Clear history", as Radix puts it. */
+async function cancelWhileClearing(page: Page): Promise<FakeElement> {
+  const trigger = buttonByText(page, "Clear history")!;
+  await click(page, trigger);
+  await click(page, dialogButton(page, "Clear history"));
+  await click(page, dialogButton(page, "Cancel"));
+  trigger.focus();
+  return trigger;
+}
+
+const removeLabelOf = (page: Page, title: string) => removeButton(page, title).getAttribute("aria-label");
+
+describe("focus when answers arrive in any order (review 3)", () => {
+  const A = entryFor(X);
+  const B = entryFor(Y);
+  const C = entryFor(Z);
+
+  it("a keyboard removal still waiting, then a keyboard 'Delete leftover details' answered first: focus stays on the heading", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B, C], residue: true });
+    const page = await mountSection(section.Host);
+    await keyPress(page, removeButton(page, "Title a1"));
+    await keyPress(page, buttonByText(page, HISTORY_RESIDUE_ACTION)!);
+    await section.held.residue[0].release("done", { items: [A, B, C], residue: false });
+    assert.equal(activeLabel(), HISTORY_HEADING);
+    await section.held.remove.get(X)!.release("done", { items: [B, C], residue: false });
+    assert.equal(activeLabel(), HISTORY_HEADING, "the earlier removal's answer does not take focus from there");
+  });
+
+  it("the same, with the earlier removal failing: focus stays on the heading", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B, C], residue: true });
+    const page = await mountSection(section.Host);
+    await keyPress(page, removeButton(page, "Title a1"));
+    await keyPress(page, buttonByText(page, HISTORY_RESIDUE_ACTION)!);
+    await section.held.residue[0].release("done", { items: [A, B, C], residue: false });
+    await section.held.remove.get(X)!.release("failed");
+    assert.equal(activeLabel(), HISTORY_HEADING);
+  });
+
+  it("a keyboard removal still waiting, then a pointer removal answered first: focus is not moved for either", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B, C], residue: false });
+    const page = await mountSection(section.Host);
+    await keyPress(page, removeButton(page, "Title a1"));
+    await click(page, removeButton(page, "Title b2"), { focus: true }); // focused on mousedown (Chromium, Firefox)
+    await section.held.remove.get(Y)!.release("done", { items: [A, C], residue: false });
+    await section.held.remove.get(X)!.release("done", { items: [C], residue: false });
+    assert.equal(activeLabel(), "BODY", "the person moved on with the pointer: no Remove control is focused for them");
+  });
+
+  it("a cancelled clear answered while a keyboard removal waits with focus on its control: focus follows that removal", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B], residue: false });
+    const page = await mountSection(section.Host);
+    await cancelWhileClearing(page);
+    await keyPress(page, removeButton(page, "Title a1"));
+    await section.held.clear[0].release("done"); // its own view is older than one already shown: not shown
+    const next = removeLabelOf(page, "Title b2");
+    await section.held.remove.get(X)!.release("done", { items: [B], residue: false });
+    assert.equal(activeLabel(), next);
+  });
+
+  it("the same after the person moved focus off that control: focus is moved nowhere", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B], residue: false });
+    const page = await mountSection(section.Host);
+    await cancelWhileClearing(page);
+    await keyPress(page, removeButton(page, "Title a1"));
+    removeButton(page, "Title a1").blur(); // a click on the page's background
+    await section.held.clear[0].release("done");
+    await section.held.remove.get(X)!.release("done", { items: [B], residue: false });
+    assert.equal(activeLabel(), "BODY");
+  });
+
+  it("a cancelled clear answered while the list still has entries: focus stays on 'Clear history'", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B], residue: false });
+    const page = await mountSection(section.Host);
+    await cancelWhileClearing(page);
+    await section.held.clear[0].release("done", { items: [C], residue: false }); // a job recorded after the clear
+    assert.equal(activeLabel(), "Clear history");
+  });
+
+  it("a cancelled clear answered after another view emptied the list: focus is settled at once, on the emptied list", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B], residue: false });
+    const page = await mountSection(section.Host);
+    await cancelWhileClearing(page);
+    await section.show({ items: [], residue: false }); // another tab's clear, shown first: focus went with the control
+    assert.equal(activeLabel(), "BODY");
+    await section.held.clear[0].release("done"); // nothing new to show: only the answer
+    assert.equal(activeLabel(), HISTORY_EMPTY, "not left for some later update to settle");
+  });
+
+  it("a held Enter makes one attempt: 'Delete leftover details' and Remove ignore its repeats", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B, C], residue: true });
+    const page = await mountSection(section.Host);
+    const first = await keyPress(page, buttonByText(page, HISTORY_RESIDUE_ACTION)!);
+    await section.held.residue[0].release("incomplete", { items: [A, B, C], residue: true }); // still left: still offered
+    const repeated = await keyPress(page, buttonByText(page, HISTORY_RESIDUE_ACTION)!, { repeat: true });
+    assert.deepEqual([first.clicked, repeated.clicked, section.held.residue.length], [true, false, 1]);
+    await keyPress(page, removeButton(page, "Title a1"));
+    await section.held.remove.get(X)!.release("done", { items: [B, C], residue: true });
+    assert.equal(activeLabel(), removeLabelOf(page, "Title b2"), "focus moved to the next entry's Remove");
+    const held = await keyPress(page, removeButton(page, "Title b2"), { repeat: true });
+    assert.equal(held.clicked, false);
+    assert.equal(section.held.remove.has(Y), false, "the next entry is not removed by the held key");
+  });
+});
+
 describe("clearing the history from this page", () => {
   it("the confirm clears every entry stored or shown, announces it, and the list says it is empty", async () => {
     storeHistory([entryFor(X), entryFor(Y), entryFor(Z)]);
@@ -1551,6 +1788,37 @@ describe("storage that is missing, fails or cannot be read", () => {
     await visibility("visible");
     assert.ok(idb.log.filter((line) => line === "open this tab").length > opensBefore, "the page did try to read again");
     assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"], "not blanked by a failed read");
+  });
+
+  it("while localStorage refuses reads, the stored list is shown at once and a job that ends is recorded (review 3)", async () => {
+    storeHistory([entryFor(X), entryFor(Y)]);
+    browserLocal.failGet = true;
+    rememberJob(RUNNING);
+    const status = holdStatus(RUNNING, { first: "downloading" });
+    const page = await loadPage();
+    await waitFor(() => network.requests.filter((r) => r.endsWith(`${RUNNING}/status`)).length >= 2, "the next read in flight", 3_000);
+    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"], "the page load shows the stored list");
+    assert.ok(!page.text().includes(HISTORY_RESIDUE_NOTICE), "nothing is known to be left over");
+    await status.release("ready");
+    await waitFor(() => shownHistory(page).length === 3, "the outcome to be recorded");
+    assert.deepEqual(shownHistory(page), ["Title d4", "Title a1", "Title b2"]);
+  });
+
+  it("details known to be left over stay offered while localStorage refuses reads, through a job ending here (review 3)", async () => {
+    storeLegacy([entryFor(X), entryFor(Y)]);
+    browserLocal.failRemove.add(LEGACY_HISTORY_STORAGE_KEY);
+    rememberJob(RUNNING);
+    const status = holdStatus(RUNNING, { first: "downloading" });
+    const page = await loadPage();
+    await waitFor(() => network.requests.filter((r) => r.endsWith(`${RUNNING}/status`)).length >= 2, "the next read in flight", 3_000);
+    await click(page, removeButton(page, "Title a1"));
+    assert.ok(page.text().includes(HISTORY_RESIDUE_NOTICE), "X's details could not be deleted");
+    browserLocal.failGet = true;
+    await status.release("ready");
+    await waitFor(() => shownHistory(page).includes("Title d4"), "the outcome to be recorded");
+    assert.ok(page.text().includes(HISTORY_RESIDUE_NOTICE), "a record that cannot read the older copy keeps the notice");
+    assert.ok(buttonByText(page, HISTORY_RESIDUE_ACTION), "and its retry");
+    assert.ok(browserLocal.contents().includes('"Title a1"'), "the details are indeed still there");
   });
 
   it("malformed stored data never breaks the page", async () => {

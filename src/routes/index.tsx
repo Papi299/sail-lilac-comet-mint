@@ -65,7 +65,7 @@ function Downloader() {
   const [video, setVideo] = useState<VideoMetadata | null>(null);
   const [simpleMode, setSimpleMode] = useState(true);
   const [selectedId, setSelectedId] = useState("");
-  const [history, setHistory] = useState<HistoryView>({ items: [], residue: false });
+  const [history, setHistory] = useState<HistoryView & { residue: boolean }>({ items: [], residue: false });
   const [starting, setStarting] = useState(false);
   const videoRef = useRef<VideoMetadata | null>(null);
   const stateRef = useRef<DownloaderState>(state);
@@ -86,7 +86,9 @@ function Downloader() {
   function showHistory(request: number, view: HistoryView) {
     if (request <= historyShown.current) return;
     historyShown.current = request;
-    setHistory(view);
+    // `residue` null: the older version's copy could not be read, so whether
+    // details are left there is not known — the notice stays as it is shown.
+    setHistory((shown) => ({ items: view.items, residue: view.residue ?? shown.residue }));
   }
 
   // This page reads the history after hydration, and again whenever another

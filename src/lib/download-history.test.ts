@@ -207,24 +207,110 @@ describe("transitions (pure)", () => {
     assert.equal(rotated.next.retiredSince, T0 + RETIRED_GENERATION_MS);
   });
 
-  it("a clock that went back rotates nothing until it has caught up (kept longer, never shorter); an unreadable start begins counting now", () => {
+  it("a clock that went back merges both generations into one starting then: nothing is dropped, and that clock runs the rest (review 3)", () => {
     const s = state([], [historyJobKey(id(2))], [historyJobKey(id(1))], T0);
-    assert.equal(apply(s, { kind: "sync" }, [], T0 - 10 * RETIRED_GENERATION_MS).changed, false, "set back: nothing moves");
-    assert.equal(apply(s, { kind: "sync" }, [], T0 + RETIRED_GENERATION_MS - 1).changed, false, "caught up, not yet 24 h: nothing moves");
+    const back = apply(s, { kind: "sync" }, [], T0 - 10 * RETIRED_GENERATION_MS);
+    assert.deepEqual(back.next.retired, [historyJobKey(id(2)), historyJobKey(id(1))], "one generation, newest first");
+    assert.deepEqual(back.next.retiredEarlier, []);
+    assert.equal(back.next.retiredSince, T0 - 10 * RETIRED_GENERATION_MS);
+    const almost = apply(back.next, { kind: "sync" }, [], T0 - 9 * RETIRED_GENERATION_MS - 1);
+    assert.equal(almost.changed, false, "not yet 24 h by that clock: nothing moves");
+    const once = apply(back.next, { kind: "sync" }, [], T0 - 9 * RETIRED_GENERATION_MS);
+    assert.deepEqual(once.next.retiredEarlier, [historyJobKey(id(2)), historyJobKey(id(1))], "24 h later: the earlier generation");
+    const twice = apply(once.next, { kind: "sync" }, [], T0 - 8 * RETIRED_GENERATION_MS);
+    assert.ok(!isRetired(twice.next, id(1)) && !isRetired(twice.next, id(2)), "48 h later: dropped, not kept until the clock is back at T0");
     const restarted = apply(state([], [historyJobKey(id(2))], [], null), { kind: "sync" }, [], T0 + 5);
-    assert.equal(restarted.next.retiredSince, T0 + 5);
+    assert.equal(restarted.next.retiredSince, T0 + 5, "an unreadable start begins counting now");
     assert.deepEqual(restarted.next.retired, [historyJobKey(id(2))]);
   });
 
-  it("a clock set back and then corrected never drops the earlier generation early (review 2)", () => {
-    // Rotation at T0 moved job 1's fingerprint into the earlier generation; it may be dropped only at T0 + 24 h or later.
+  it("a clock set back and then corrected never drops a fingerprint early (review 2)", () => {
+    // Rotation at T0 moved job 1's fingerprint into the earlier generation.
     let s = state([], [], [historyJobKey(id(1))], T0);
     s = apply(s, { kind: "remove", jobId: id(2) }, [], T0 - 3 * RETIRED_GENERATION_MS).next; // the clock is set back 3 days
     s = apply(s, { kind: "sync" }, [], T0 + HOUR).next; // and corrected, one hour after the rotation
-    assert.ok(isRetired(s, id(1)), "still kept one hour after its rotation");
+    assert.ok(isRetired(s, id(1)) && isRetired(s, id(2)), "both kept after the correction");
     s = apply(s, { kind: "sync" }, [], T0 + RETIRED_GENERATION_MS).next;
-    assert.ok(!isRetired(s, id(1)), "dropped once 24 h of the clock have passed since its rotation");
-    assert.ok(isRetired(s, id(2)), "the job removed meanwhile is kept");
+    assert.ok(isRetired(s, id(1)) && isRetired(s, id(2)), "24 h after job 1's rotation: kept longer, never shorter");
+    s = apply(s, { kind: "sync" }, [], T0 + HOUR + RETIRED_GENERATION_MS).next;
+    assert.ok(!isRetired(s, id(1)) && !isRetired(s, id(2)), "dropped 24 h (by the clock) after the correction's rotation");
+  });
+
+  it(`merging keeps the newest ${RETIRED_GENERATION_LIMIT}: a fingerprint goes only with that many newer ones (review 3)`, () => {
+    for (const newer of [RETIRED_GENERATION_LIMIT - 1, RETIRED_GENERATION_LIMIT]) {
+      // Job 1 is in the earlier generation, with 10 newer there; the rest of the newer ones are in the current one.
+      const earlier = [...Array.from({ length: 10 }, (_, i) => historyJobKey(id(100 + i))), historyJobKey(id(1))];
+      const current = Array.from({ length: newer - 10 }, (_, i) => historyJobKey(id(10_000 + i)));
+      const merged = apply(state([], current, earlier, T0), { kind: "sync" }, [], T0 - HOUR).next;
+      assert.equal(isRetired(merged, id(1)), newer < RETIRED_GENERATION_LIMIT, `${newer} newer fingerprints`);
+      assert.ok(merged.retired.length <= RETIRED_GENERATION_LIMIT);
+    }
+  });
+
+  it("a fingerprint is dropped early only under the documented conditions, whatever the clock does (property, review 3)", () => {
+    // Real time t and the browser clock c = t + offset are tracked apart. A fingerprint retired at real time r may
+    // still matter until r + 1 h. Before then it may be gone only if RETIRED_GENERATION_LIMIT or more other
+    // fingerprints were retired after it, or two changes made after it read browser times 24 h or more apart.
+    const MIN = 60 * 1000;
+    let seed = 20_261_201;
+    const random = () => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+      return seed / 2_147_483_648;
+    };
+    let early = 0;
+    for (let run = 0; run < 400; run += 1) {
+      const targeted = run % 2 === 1;
+      let s: StoredHistory = EMPTY_HISTORY;
+      let t = T0;
+      let offset = 0;
+      let next = run * 1_000_000;
+      let order = 0; // retirement order: a larger number is retired later
+      const retired = new Map<string, { at: number; order: number; change: number }>();
+      const clocks: number[] = []; // the browser time each change read, in order
+      for (let step = 0; step < 70; step += 1) {
+        const r = random();
+        let mutation: HistoryMutation | null = null;
+        let legacy: HistoryItem[] | null = [];
+        if (r < 0.3) t += Math.floor(random() * (random() < (targeted ? 0.7 : 0.5) ? 40 * MIN : 25 * HOUR));
+        else if (r < 0.4) offset -= Math.floor(targeted ? (20 + random() * 8) * HOUR : random() * 10 * RETIRED_GENERATION_MS);
+        else if (r < 0.5) offset += Math.floor(targeted ? (20 + random() * 8) * HOUR : random() * 10 * RETIRED_GENERATION_MS);
+        else if (r < 0.65)
+          mutation = { kind: "remove", jobId: s.items.length > 0 && random() < 0.5 ? s.items[0].jobId : id((next += 1)) };
+        else if (r < 0.8) mutation = { kind: "record", entry: historyEntryForJob(job((next += 1)), null, t + offset) };
+        else if (r < 0.86) mutation = { kind: "clear", shownJobIds: [id((next += 1)), id((next += 1))] };
+        else if (r < 0.96) mutation = { kind: "sync" };
+        else {
+          mutation = { kind: "sync" };
+          legacy = null; // the older builds' key could not be read
+        }
+        if (mutation === null) continue;
+        const now = t + offset;
+        const before = new Set([...s.retired, ...s.retiredEarlier]);
+        s = applyHistoryMutation(s, legacy, mutation, now).next;
+        clocks.push(now);
+        const kept = [...s.retired, ...s.retiredEarlier];
+        // Newly retired keys, oldest first (each generation lists the newest first).
+        for (const key of [...s.retired].reverse()) {
+          if (!before.has(key)) retired.set(key, { at: t, order: (order += 1), change: clocks.length });
+        }
+        const keptSet = new Set(kept);
+        for (const [key, info] of retired) {
+          if (keptSet.has(key) || t - info.at >= HOUR) continue;
+          // The largest c_j - c_i over two changes i < j made after it (all within the hour).
+          let clockGain = 0;
+          let lowest = Infinity;
+          for (const c of clocks.slice(info.change)) {
+            clockGain = Math.max(clockGain, c - lowest);
+            lowest = Math.min(lowest, c);
+          }
+          const excused = order - info.order >= RETIRED_GENERATION_LIMIT || clockGain >= RETIRED_GENERATION_MS;
+          assert.ok(excused, `run ${run}: a fingerprint retired ${(t - info.at) / MIN} min ago was dropped without cause`);
+          early += 1;
+          retired.delete(key);
+        }
+      }
+    }
+    assert.ok(early > 0, "the clock moves made early drops happen (each under a documented condition)");
   });
 
   it("every fingerprint is kept at least 24 h of browser time, whatever the changes in between (property)", () => {
@@ -434,14 +520,40 @@ describe("B01: a change is reported done only when the details are gone", () => 
     assertDetailsGone(browser, 1);
   });
 
-  it("while localStorage refuses reads, recording rotates nothing away and a refresh keeps what is shown", async () => {
+  it("while localStorage refuses reads, the list is read and recorded, nothing rotates away, and residue is unknown (review 3)", async () => {
     const browser = new Browser();
     browser.seed(state([entry(2)], [historyJobKey(id(9))], [historyJobKey(id(1))], T0));
     browser.clock = T0 + 5 * RETIRED_GENERATION_MS;
     browser.local.failGet = true;
-    assert.equal((await recordFinishedJob(job(3), null, 3, browser.tab())).kind, "recorded");
+    const recorded = await recordFinishedJob(job(3), null, 1_700_000_000_000 + 3, browser.tab());
+    assert.equal(recorded.kind, "recorded");
+    assert.equal(recorded.kind === "recorded" && recorded.view.residue, null, "a record cannot tell whether details are left");
     assert.ok(isRetired(browser.state(), id(1)) && isRetired(browser.state(), id(9)), "no generation dropped while unread");
-    assert.deepEqual(await refreshHistory(browser.tab()), { kind: "unavailable" }, "whether details are left cannot be told");
+    assert.deepEqual(
+      await refreshHistory(browser.tab("after-reload")),
+      { kind: "ok", view: { items: [entry(3), entry(2)], residue: null } },
+      "a reload shows the stored list; whether details are left cannot be told",
+    );
+  });
+
+  it("an import whose older-copy check fails after the commit reports residue as unknown, never as none (review 3)", async () => {
+    const browser = new Browser();
+    browser.seedLegacy([entry(1)]);
+    browser.idb.hooks.commit = () => {
+      browser.local.failGet = true; // readable inside the transaction, refused right after it
+      return null;
+    };
+    const read = await refreshHistory(browser.tab());
+    browser.idb.hooks.commit = undefined;
+    assert.deepEqual(read, { kind: "ok", view: { items: [entry(1)], residue: null } });
+    browser.local.failGet = false;
+    browser.idb.hooks.commit = () => {
+      browser.local.failGet = true;
+      return null;
+    };
+    const recorded = await recordFinishedJob(job(2), null, 2, browser.tab());
+    browser.idb.hooks.commit = undefined;
+    assert.equal(recorded.kind === "recorded" && recorded.view.residue, null, "the same for a record");
   });
 
   it("a deletion whose older-copy check fails after the commit is 'incomplete' and keeps the notice", async () => {
