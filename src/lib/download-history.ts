@@ -63,10 +63,12 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  * generation also keeps at most RETIRED_GENERATION_LIMIT fingerprints (the
  * oldest go first), so storage stays bounded whatever happens. Only this
  * browser's clock is read, and only against itself: never against the
- * Worker's. A fingerprint can be dropped while it may still matter only if
- * more than RETIRED_GENERATION_LIMIT entries leave this browser's list within
- * that hour, or the browser clock jumps forward by 24 hours or more twice
- * within it (the design record derives both conditions from the code's limits).
+ * Worker's. A clock that went back delays rotation (fingerprints are kept
+ * longer); nothing rotates while the older builds' key cannot be read. A
+ * fingerprint can be dropped while it may still matter only if more than
+ * RETIRED_GENERATION_LIMIT entries leave this browser's list within that hour,
+ * or the browser clock jumps forward by 24 hours or more twice within it (the
+ * design record derives both conditions from the code's limits).
  *
  * Older builds. They read and write `videofetch:history` in localStorage (a
  * plain `HistoryItem[]`). Every change made here first imports that key (its
@@ -276,18 +278,18 @@ function unique(values: string[]): string[] {
 
 /**
  * Starts a new generation when the current one is RETIRED_GENERATION_MS old:
- * it becomes the earlier one, and the one before is dropped. A start in the
- * future (the clock went back) or an unreadable one begins counting again now,
- * so a clock change only ever keeps fingerprints longer. A job whose details an
- * older build still holds (`legacy`) stays retired whatever its age: dropping
- * it would let the next import list the job again.
+ * it becomes the earlier one, and the one before is dropped. A clock that went
+ * back (a start in the future) rotates nothing until it has caught up: moving
+ * the start back instead would bring the next rotation forward and drop the
+ * earlier generation early. So a clock change only ever keeps fingerprints
+ * longer (bounded by the count). An unreadable start begins counting now. A
+ * job whose details an older build still holds (`legacy`) stays retired
+ * whatever its age: dropping it would let the next import list the job again.
  */
 function rotated(state: StoredHistory, legacy: readonly HistoryItem[], now: number): StoredHistory {
   if (!Number.isFinite(now)) return state;
   const holding = state.retired.length > 0 || state.retiredEarlier.length > 0;
-  if (state.retiredSince === null || state.retiredSince > now) {
-    return holding ? { ...state, retiredSince: now } : state;
-  }
+  if (state.retiredSince === null) return holding ? { ...state, retiredSince: now } : state;
   if (now - state.retiredSince < RETIRED_GENERATION_MS) return state;
   const next: StoredHistory = {
     items: state.items,
@@ -391,8 +393,9 @@ export function legacyResidue(state: StoredHistory, legacy: readonly HistoryItem
   return legacy.filter((item) => isRetired(state, item.jobId));
 }
 
-function viewOf(state: StoredHistory, legacy: readonly HistoryItem[]): HistoryView {
-  return { items: state.items.slice(0, HISTORY_LIMIT), residue: legacyResidue(state, legacy).length > 0 };
+function viewOf(state: StoredHistory, legacy: readonly HistoryItem[], legacyChecked = true): HistoryView {
+  // Unchecked after a change: the notice (and its retry) stays until a read can tell.
+  return { items: state.items.slice(0, HISTORY_LIMIT), residue: !legacyChecked || legacyResidue(state, legacy).length > 0 };
 }
 
 // ---------------------------------------------------------------------------
@@ -523,12 +526,13 @@ function transact(
         }
         // Inside the transaction: no other change can commit between this read and the write below.
         const legacy = readLegacy(env.localStorage);
-        const unknown = env.localStorage !== null && !legacy.readable;
-        if (unknown && verifyLegacy) {
+        // localStorage that exists but refuses reads: a deletion cannot be checked, so it is refused.
+        if (verifyLegacy && env.localStorage !== null && !legacy.readable) {
           tx.abort();
           return;
         }
-        const result = applyHistoryMutation(state, unknown ? null : parseLegacyHistory(legacy.raw), mutation, env.now());
+        // Unread (refused, or no localStorage at all): nothing is imported and no fingerprint rotates away.
+        const result = applyHistoryMutation(state, legacy.readable ? parseLegacyHistory(legacy.raw) : null, mutation, env.now());
         if (result.changed) store.put(serializeStoredHistory(result.next), HISTORY_RECORD_KEY);
         committed = { state: result.next, changed: result.changed, decision: result.decision, legacyRaw: legacy.raw };
       };
@@ -678,6 +682,8 @@ export type HistoryRead = { kind: "ok"; view: HistoryView } | { kind: "unavailab
 export async function refreshHistory(env: HistoryEnvironment = browserHistoryEnvironment()): Promise<HistoryRead> {
   if (env.indexedDB === null) return { kind: "unavailable" };
   const legacy = readLegacy(env.localStorage);
+  // Whether details are left there cannot be told now: keep what is shown (the notice included).
+  if (env.localStorage !== null && !legacy.readable) return { kind: "unavailable" };
   if (legacy.raw !== null) {
     const run = await change(env, { kind: "sync" });
     return run === null ? { kind: "unavailable" } : { kind: "ok", view: viewOf(run.committed.state, run.legacyLeft) };
@@ -732,7 +738,7 @@ export async function removeHistoryItem(
 ): Promise<HistoryChangeOutcome> {
   const run = await change(env, { kind: "remove", jobId }, true);
   if (run === null) return { kind: "failed" };
-  const view = viewOf(run.committed.state, run.legacyLeft);
+  const view = viewOf(run.committed.state, run.legacyLeft, run.legacyChecked);
   const left = !run.legacyChecked || run.legacyLeft.some((item) => item.jobId === jobId);
   return { kind: left ? "incomplete" : "done", view };
 }
@@ -749,7 +755,7 @@ export async function clearHistory(
 ): Promise<HistoryChangeOutcome> {
   const run = await change(env, { kind: "clear", shownJobIds }, true);
   if (run === null) return { kind: "failed" };
-  const view = viewOf(run.committed.state, run.legacyLeft);
+  const view = viewOf(run.committed.state, run.legacyLeft, run.legacyChecked);
   return { kind: view.residue || !run.legacyChecked ? "incomplete" : "done", view };
 }
 
@@ -757,7 +763,7 @@ export async function clearHistory(
 export async function deleteHistoryResidue(env: HistoryEnvironment = browserHistoryEnvironment()): Promise<HistoryChangeOutcome> {
   const run = await change(env, { kind: "sync" }, true);
   if (run === null) return { kind: "failed" };
-  const view = viewOf(run.committed.state, run.legacyLeft);
+  const view = viewOf(run.committed.state, run.legacyLeft, run.legacyChecked);
   return { kind: view.residue || !run.legacyChecked ? "incomplete" : "done", view };
 }
 

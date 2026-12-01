@@ -207,16 +207,24 @@ describe("transitions (pure)", () => {
     assert.equal(rotated.next.retiredSince, T0 + RETIRED_GENERATION_MS);
   });
 
-  it("a clock that went back drops nothing and counts again from now; an unreadable start begins counting now", () => {
+  it("a clock that went back rotates nothing until it has caught up (kept longer, never shorter); an unreadable start begins counting now", () => {
     const s = state([], [historyJobKey(id(2))], [historyJobKey(id(1))], T0);
-    const back = apply(s, { kind: "sync" }, [], T0 - 10 * RETIRED_GENERATION_MS).next;
-    assert.deepEqual([back.retired, back.retiredEarlier], [[historyJobKey(id(2))], [historyJobKey(id(1))]], "nothing dropped");
-    assert.equal(back.retiredSince, T0 - 10 * RETIRED_GENERATION_MS, "not pinned to a start in the future");
-    const later = apply(back, { kind: "sync" }, [], T0 - 10 * RETIRED_GENERATION_MS + RETIRED_GENERATION_MS - 1).next;
-    assert.deepEqual(later.retiredEarlier, [historyJobKey(id(1))], "a full generation is counted from the correction");
+    assert.equal(apply(s, { kind: "sync" }, [], T0 - 10 * RETIRED_GENERATION_MS).changed, false, "set back: nothing moves");
+    assert.equal(apply(s, { kind: "sync" }, [], T0 + RETIRED_GENERATION_MS - 1).changed, false, "caught up, not yet 24 h: nothing moves");
     const restarted = apply(state([], [historyJobKey(id(2))], [], null), { kind: "sync" }, [], T0 + 5);
     assert.equal(restarted.next.retiredSince, T0 + 5);
     assert.deepEqual(restarted.next.retired, [historyJobKey(id(2))]);
+  });
+
+  it("a clock set back and then corrected never drops the earlier generation early (review 2)", () => {
+    // Rotation at T0 moved job 1's fingerprint into the earlier generation; it may be dropped only at T0 + 24 h or later.
+    let s = state([], [], [historyJobKey(id(1))], T0);
+    s = apply(s, { kind: "remove", jobId: id(2) }, [], T0 - 3 * RETIRED_GENERATION_MS).next; // the clock is set back 3 days
+    s = apply(s, { kind: "sync" }, [], T0 + HOUR).next; // and corrected, one hour after the rotation
+    assert.ok(isRetired(s, id(1)), "still kept one hour after its rotation");
+    s = apply(s, { kind: "sync" }, [], T0 + RETIRED_GENERATION_MS).next;
+    assert.ok(!isRetired(s, id(1)), "dropped once 24 h of the clock have passed since its rotation");
+    assert.ok(isRetired(s, id(2)), "the job removed meanwhile is kept");
   });
 
   it("every fingerprint is kept at least 24 h of browser time, whatever the changes in between (property)", () => {
@@ -256,7 +264,7 @@ describe("transitions (pure)", () => {
     assert.ok(!isRetired(goneLater, id(1)), "dropped once the details are gone and two generations have passed");
   });
 
-  it("while the older builds' key cannot be read, nothing is imported and no fingerprint is dropped", () => {
+  it("while the older builds' key cannot be read, nothing is imported and no fingerprint is dropped (pure)", () => {
     const s = state([entry(2)], [historyJobKey(id(9))], [historyJobKey(id(1))], T0);
     const result = applyHistoryMutation(s, null, { kind: "record", entry: entry(3) }, T0 + 5 * RETIRED_GENERATION_MS);
     assert.equal(result.decision, "recorded");
@@ -426,12 +434,45 @@ describe("B01: a change is reported done only when the details are gone", () => 
     assertDetailsGone(browser, 1);
   });
 
+  it("while localStorage refuses reads, recording rotates nothing away and a refresh keeps what is shown", async () => {
+    const browser = new Browser();
+    browser.seed(state([entry(2)], [historyJobKey(id(9))], [historyJobKey(id(1))], T0));
+    browser.clock = T0 + 5 * RETIRED_GENERATION_MS;
+    browser.local.failGet = true;
+    assert.equal((await recordFinishedJob(job(3), null, 3, browser.tab())).kind, "recorded");
+    assert.ok(isRetired(browser.state(), id(1)) && isRetired(browser.state(), id(9)), "no generation dropped while unread");
+    assert.deepEqual(await refreshHistory(browser.tab()), { kind: "unavailable" }, "whether details are left cannot be told");
+  });
+
+  it("a deletion whose older-copy check fails after the commit is 'incomplete' and keeps the notice", async () => {
+    const browser = new Browser();
+    await recordN(browser, [1, 2]);
+    browser.idb.hooks.commit = () => {
+      browser.local.failGet = true; // readable inside the transaction, refused right after it
+      return null;
+    };
+    const removed = await removeHistoryItem(id(1), browser.tab());
+    browser.idb.hooks.commit = undefined;
+    assert.equal(removed.kind, "incomplete");
+    assert.equal(removed.kind === "incomplete" && removed.view.residue, true, "the retry stays offered until a read can tell");
+    assert.deepEqual(browser.listed(), [id(2)]);
+  });
+
   it("without localStorage there is no older copy to check: changes commit and report done", async () => {
     const browser = new Browser();
     const tab: HistoryEnvironment = { ...browser.tab(), localStorage: null };
     await recordFinishedJob(job(1), null, 1, tab);
     assert.equal((await removeHistoryItem(id(1), tab)).kind, "done");
     assertDetailsGone(browser, 1);
+  });
+
+  it("without localStorage no fingerprint rotates away (an older copy might be out of reach, not gone)", async () => {
+    const browser = new Browser();
+    browser.seed(state([], [historyJobKey(id(9))], [historyJobKey(id(1))], T0));
+    browser.clock = T0 + 5 * RETIRED_GENERATION_MS;
+    const tab: HistoryEnvironment = { ...browser.tab(), localStorage: null };
+    assert.equal((await recordFinishedJob(job(3), null, 3, tab)).kind, "recorded");
+    assert.ok(isRetired(browser.state(), id(1)) && isRetired(browser.state(), id(9)));
   });
 
   it("a record written by a newer build is neither shown nor overwritten", async () => {
@@ -825,8 +866,11 @@ describe("older builds' localStorage key", () => {
     const before = browser.idb.log.length;
     let writes = 0;
     browser.idb.hooks.commit = () => {
-      writes += 1;
-      browser.seedLegacy([entry(100 + writes), entry(1)]); // a new entry each time, as fast as the store commits
+      // A new entry each time, as fast as the store commits (for 20 commits: an unbounded loop would show as 21).
+      if (writes < 20) {
+        writes += 1;
+        browser.seedLegacy([entry(100 + writes), entry(1)]);
+      }
       return null;
     };
     const outcome = await deleteHistoryResidue(browser.tab("B"));

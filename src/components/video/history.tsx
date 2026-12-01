@@ -64,10 +64,8 @@ type Announcement = { text: string; id: number };
 /** Where keyboard focus goes once the change it waits for is shown. */
 type FocusIntent =
   | { kind: "row"; jobId: string; index: number; from: HTMLElement }
-  /** The emptied list (after a clear whose dialog was cancelled while it ran). */
-  | { kind: "list"; from: HTMLElement | null }
-  /** Somewhere that does nothing when pressed: the heading, or the emptied list. */
-  | { kind: "section"; from: HTMLElement };
+  /** Somewhere that does nothing when pressed: the emptied list, else the heading. */
+  | { kind: "section"; from: HTMLElement | null };
 
 type Props = {
   items: HistoryItem[];
@@ -133,7 +131,7 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
       (emptyLine.current ?? heading.current)?.focus();
       return;
     }
-    const next = intent.kind === "row" ? nextFocusIndex(intent.index, items.length) : items.length > 0 ? 0 : null;
+    const next = nextFocusIndex(intent.index, items.length);
     if (next === null) emptyLine.current?.focus();
     else removeButtons.current[next]?.focus();
   }, [items, residue]);
@@ -188,7 +186,7 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
         // Cancelled while it ran: focus went back to "Clear history", which
         // the emptied list no longer has. Only from there (or from nowhere)
         // is it moved — never from where the person has put it since.
-        focusIntent.current = { kind: "list", from: clearTrigger.current };
+        focusIntent.current = { kind: "section", from: clearTrigger.current };
       }
     } finally {
       clearPending.current = false;
@@ -239,6 +237,10 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
               type="button"
               variant="outline"
               size="sm"
+              onKeyDown={(event) => {
+                // A held key repeats: one attempt per press.
+                if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+              }}
               onClick={(event) => {
                 if (event.detail > 1) return;
                 void deleteResidue(event.currentTarget, event.detail === 0);

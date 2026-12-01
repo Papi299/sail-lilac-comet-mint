@@ -413,6 +413,27 @@ const fakeWindow = {
 };
 fakeDocument.defaultView = fakeWindow;
 Object.assign(globalThis, { window: fakeWindow, document: fakeDocument, IS_REACT_ACT_ENVIRONMENT: true });
+
+// Focus, modelled for this file's focus checks (the copied double does not model it): focus() makes the element the
+// active element, blur() returns focus to the body, and removing the active element or an ancestor moves focus to the
+// body, as browsers do.
+const isInside = (node: FakeNode | null, root: FakeNode): boolean => {
+  for (let at = node; at !== null; at = at.parentNode) if (at === root) return true;
+  return false;
+};
+fakeDocument.activeElement = fakeDocument.body;
+FakeElement.prototype.focus = function (this: FakeElement): void {
+  fakeDocument.activeElement = this;
+};
+FakeElement.prototype.blur = function (this: FakeElement): void {
+  if (fakeDocument.activeElement === this) fakeDocument.activeElement = fakeDocument.body;
+};
+const detach = FakeNode.prototype.removeChild;
+FakeNode.prototype.removeChild = function (this: FakeNode, child: FakeNode): FakeNode {
+  const removed = detach.call(this, child);
+  if (isInside(fakeDocument.activeElement, child)) fakeDocument.activeElement = fakeDocument.body;
+  return removed;
+};
 Object.defineProperty(globalThis, "sessionStorage", { value: tabSession, configurable: true, writable: true });
 Object.defineProperty(globalThis, "localStorage", { get: () => fakeWindow.localStorage, configurable: true });
 
@@ -695,8 +716,13 @@ function announced(page: Page): string {
   return status?.textContent ?? "";
 }
 
-/** A pointer click (detail 1), delivered to React's listeners on the root container; then the store settles. */
-async function click(page: Page, target: FakeElement): Promise<void> {
+/**
+ * A pointer click (detail 1), delivered to React's listeners on the root container; then the store settles. With
+ * `focus`, the button is focused first, as Chromium and Firefox do on mousedown. `press` is the keyboard's click:
+ * the control is focused and activated with detail 0, as Enter and Space do.
+ */
+async function click(page: Page, target: FakeElement, options: { focus?: boolean; detail?: number } = {}): Promise<void> {
+  if (options.focus) target.focus();
   const event = {
     type: "click",
     target,
@@ -708,7 +734,7 @@ async function click(page: Page, target: FakeElement): Promise<void> {
     timeStamp: Date.now(),
     button: 0,
     buttons: 0,
-    detail: 1,
+    detail: options.detail ?? 1,
     preventDefault() {
       this.defaultPrevented = true;
     },
@@ -726,6 +752,15 @@ async function click(page: Page, target: FakeElement): Promise<void> {
     await drainInsideAct();
   });
 }
+
+async function press(page: Page, target: FakeElement): Promise<void> {
+  await click(page, target, { focus: true, detail: 0 });
+}
+
+const activeLabel = () => {
+  const active = fakeDocument.activeElement;
+  return active === fakeDocument.body ? "BODY" : (active?.getAttribute("aria-label") ?? active?.textContent ?? null);
+};
 
 /** Typing into a field: its value changes, then React's root listeners get the `input` event. */
 async function typeInto(page: Page, input: FakeElement, value: string): Promise<void> {
@@ -829,6 +864,7 @@ afterEach(async () => {
   }
   mounted.clear();
   fakeDocument.body.childNodes.length = 0;
+  fakeDocument.activeElement = fakeDocument.body;
   network.reset();
   tabSession.reset();
   tabSession.failRemove = false;
@@ -1209,6 +1245,53 @@ describe("what the format selector shows is what is sent", () => {
     await click(page, buttonByText(page, "Download")!);
     assert.deepEqual(network.creates.map((c) => c.formatId), ["direct-original"]);
   });
+});
+
+describe("where focus goes (review findings F5, F6)", () => {
+  async function leftover(): Promise<Page> {
+    storeLegacy([entryFor(X), entryFor(Y), entryFor(Z)]);
+    browserLocal.failRemove.add(LEGACY_HISTORY_STORAGE_KEY);
+    const page = await loadPage();
+    await click(page, removeButton(page, "Title a1"));
+    assert.ok(page.text().includes(HISTORY_RESIDUE_NOTICE), "an older copy of X is left");
+    browserLocal.failRemove.clear();
+    return page;
+  }
+
+  it("a keyboard 'Delete leftover details' puts focus on the section heading — nothing a key press would change", async () => {
+    const page = await leftover();
+    await press(page, buttonByText(page, HISTORY_RESIDUE_ACTION)!);
+    assert.equal(announced(page), HISTORY_RESIDUE_DELETED_STATUS);
+    assert.equal(activeLabel(), "Recent in this browser");
+  });
+
+  it("a pointer 'Delete leftover details' moves focus nowhere: never onto an entry's Remove control", async () => {
+    const page = await leftover();
+    await click(page, buttonByText(page, HISTORY_RESIDUE_ACTION)!, { focus: true });
+    assert.equal(announced(page), HISTORY_RESIDUE_DELETED_STATUS);
+    assert.equal(activeLabel(), "BODY", "the control went away with the notice; focus was not moved");
+  });
+
+  for (const moved of [true, false]) {
+    it(`a clear cancelled while it runs, ${moved ? "after the person moved focus: focus stays there" : "with focus left on Clear history: focus goes to the emptied list"}`, async () => {
+      storeHistory([entryFor(X), entryFor(Y)]);
+      const page = await loadPage();
+      const trigger = buttonByText(page, "Clear history")!;
+      await click(page, trigger);
+      idb.hold();
+      await click(page, dialogButton(page, "Clear history"));
+      await click(page, dialogButton(page, "Cancel"));
+      assert.ok(!page.text().includes(CLEAR_HISTORY_TITLE), "cancelled");
+      const [input] = findAll(page.container, (e) => e.tagName === "INPUT" && e.getAttribute("aria-label") === "Video URL");
+      if (moved) input.focus();
+      else trigger.focus(); // where Radix returns focus on close
+      idb.release();
+      await flush();
+      assert.deepEqual(storedIds(), [], "the confirmed clear still completed");
+      assert.equal(announced(page), HISTORY_CLEARED_STATUS);
+      assert.equal(activeLabel(), moved ? "Video URL" : HISTORY_EMPTY);
+    });
+  }
 });
 
 describe("clearing the history from this page", () => {

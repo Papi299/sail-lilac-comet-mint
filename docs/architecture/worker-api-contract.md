@@ -1219,8 +1219,10 @@ made when the current generation is 24 hours old by this browser's clock
 makes it the earlier one and drops the one before. Each fingerprint is
 therefore kept for at least 24 hours of browser-clock time, then dropped; one
 whose job's details an older build's copy still holds is kept as long as they
-are (so that copy can never list it again). A clock that went back restarts the
-count. Each generation holds at most 5,000 (oldest out first), so storage stays
+are (so that copy can never list it again). A clock that went back delays the
+next rotation until it has caught up, and nothing rotates while the older key
+cannot be read (or localStorage does not exist): both only keep fingerprints
+longer. Each generation holds at most 5,000 (oldest out first), so storage stays
 bounded.
 Only the browser's clock is read, and only against itself. A fingerprint can be
 dropped while it may still matter only if more than 5,000 entries leave this
@@ -1256,9 +1258,10 @@ Events never decide what is stored; the transaction does.
 **When IndexedDB is unavailable.** If IndexedDB is missing, refuses to open,
 or holds a record of an unknown format (a newer build), the history is
 unavailable: nothing is shown or recorded, Remove and Clear report failure, and
-nothing falls back to localStorage. An older build's copy is left as it is. If
-localStorage itself is unavailable, an older build's copy cannot be read or
-checked by the page.
+nothing falls back to localStorage. An older build's copy is left as it is.
+While localStorage refuses reads, a refresh keeps what the page shows (whether
+details are left there cannot be told); where it does not exist at all, no page
+of the site can read or check an older copy.
 
 **Recent links.** `sessionStorage["videofetch:recent-urls"]` holds this tab's
 recently entered links (at most five). "Clear recent links", under the field,
