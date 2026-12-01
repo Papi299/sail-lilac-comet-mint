@@ -1608,8 +1608,9 @@ describe("focus when answers arrive in any order (review 3)", () => {
     const section = sectionWithHeldAnswers({ items: [A, B, C], residue: false });
     const page = await mountSection(section.Host);
     removeButton(page, "Title b2").focus();
-    removeButton(page, "Title b2").blur(); // focus put on the page
-    await keyPress(page, removeButton(page, "Title a1")); // and taken back by the keyboard
+    removeButton(page, "Title b2").blur(); // focus put on the page…
+    await settle(); // …(a click is a task of its own: what it marks is settled before the next key)
+    await keyPress(page, removeButton(page, "Title a1")); // …and taken back by the keyboard
     const next = removeLabelOf(page, "Title b2");
     await section.held.remove.get(X)!.release("done", { items: [B, C], residue: false });
     assert.equal(activeLabel(), next);
@@ -1636,6 +1637,17 @@ describe("focus when answers arrive in any order (review 3)", () => {
     await keyPress(page, removeButton(page, "Title c3")); // the last in the list: focus moves to the entry before it
     await section.held.remove.get(Z)!.release("done", { items: [B], residue: false });
     assert.equal(activeLabel(), removeLabelOf(page, "Title b2"));
+  });
+
+  it("the same browser, a cancelled clear, and another view emptying the list first: focus still goes to the emptied list (review 5)", async () => {
+    focusoutOnRemoval = true;
+    const section = sectionWithHeldAnswers({ items: [A, B], residue: false });
+    const page = await mountSection(section.Host);
+    await cancelWhileClearing(page);
+    await section.show({ items: [], residue: false }); // "Clear history" goes, with focus on it: a focusout as it goes
+    assert.equal(activeLabel(), "BODY");
+    await section.held.clear[0].release("done");
+    assert.equal(activeLabel(), HISTORY_EMPTY, "focus lost with a removed control is not focus put on the page");
   });
 
   it("a held Enter makes one attempt: 'Delete leftover details' and Remove ignore its repeats", async () => {
