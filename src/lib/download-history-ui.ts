@@ -17,8 +17,20 @@ export const CLEAR_HISTORY_CONFIRM = "Clear history";
 /** Shown when the list was emptied while the page is open; a page that loads with no history shows no section. */
 export const HISTORY_EMPTY = "No recent downloads.";
 export const HISTORY_CLEARED_STATUS = "Download history cleared.";
+/** The list was cleared, but an older version's copy of some details could not be deleted. */
+export const HISTORY_CLEARED_INCOMPLETE_STATUS =
+  "Download history cleared from the list, but some of its details are still stored in this browser.";
 export const HISTORY_REMOVE_FAILED = "We couldn't remove this download from the history in this browser.";
-export const HISTORY_CLEAR_FAILED = "We couldn't clear the download history in this browser.";
+/** Shown in the confirmation dialog, which stays open so the person can try again or cancel. */
+export const HISTORY_CLEAR_FAILED = "We couldn't clear the download history in this browser. Nothing was changed.";
+/**
+ * Shown while details of entries that left the list are still stored where an
+ * older version of VideoFetch keeps its history, with a control that deletes them.
+ */
+export const HISTORY_RESIDUE_NOTICE = "Details of some downloads removed from this list are still stored in this browser.";
+export const HISTORY_RESIDUE_ACTION = "Delete leftover details";
+export const HISTORY_RESIDUE_DELETED_STATUS = "Leftover download details deleted.";
+export const HISTORY_RESIDUE_FAILED = "We couldn't delete the leftover download details in this browser.";
 
 /** The row's second line: quality and format, e.g. "720p · MP4". */
 export function historyItemDetails(item: Pick<HistoryItem, "quality" | "format">): string {
@@ -48,6 +60,11 @@ export function historyRemoveLabels(items: readonly HistoryItem[]): string[] {
 
 export function historyRemovedStatus(title: string): string {
   return `Removed “${title}” from history.`;
+}
+
+/** The entry left the list (and cannot return), but an older version's copy of its details could not be deleted. */
+export function historyRemoveIncompleteStatus(title: string): string {
+  return `Removed “${title}” from the list, but some of its details are still stored in this browser.`;
 }
 
 /**

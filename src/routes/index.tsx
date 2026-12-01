@@ -22,17 +22,19 @@ import {
   getJobStatus,
   rememberUrl,
   startDownload,
-  type HistoryItem,
 } from "@/lib/client-api";
 import {
   clearHistory,
-  isHistoryStorageEvent,
-  readHistory,
+  deleteHistoryResidue,
   recordFinishedJob,
+  refreshHistory,
   removeHistoryItem,
+  subscribeToHistoryChanges,
+  type HistoryChangeOutcome,
+  type HistoryView,
 } from "@/lib/download-history";
-import { HISTORY_CLEAR_FAILED, HISTORY_REMOVE_FAILED } from "@/lib/download-history-ui";
-import { hasDownloadOptions, initialSelectionId } from "@/lib/download-options";
+import { HISTORY_REMOVE_FAILED, HISTORY_RESIDUE_FAILED } from "@/lib/download-history-ui";
+import { hasDownloadOptions, initialSelectionId, shownSelectionId } from "@/lib/download-options";
 import {
   downloaderReducer,
   finishedJobForHistory,
@@ -47,15 +49,6 @@ import { errorCardHeading, jobOutcomeRetry } from "@/lib/job-failure-ui";
 import type { VideoMetadata } from "@/types/media";
 
 export const Route = createFileRoute("/")({ component: Home });
-
-/**
- * The history to show now, or null when this browser's storage cannot be read
- * at all — the page then keeps showing what it has (see download-history).
- */
-function storedHistory(): HistoryItem[] | null {
-  const read = readHistory();
-  return read.kind === "ok" ? read.items : null;
-}
 
 function Home() {
   return (
@@ -72,38 +65,56 @@ function Downloader() {
   const [video, setVideo] = useState<VideoMetadata | null>(null);
   const [simpleMode, setSimpleMode] = useState(true);
   const [selectedId, setSelectedId] = useState("");
-  const [history, setHistory] = useState<HistoryItem[]>([]);
+  const [history, setHistory] = useState<HistoryView>({ items: [], residue: false });
   const [starting, setStarting] = useState(false);
   const videoRef = useRef<VideoMetadata | null>(null);
   const stateRef = useRef<DownloaderState>(state);
   const cancelRef = useRef<CancelController | null>(null);
+  const historyRequests = useRef(0);
+  const historyShown = useRef(0);
 
-  // VIDEOFETCH-DOWNLOAD-HISTORY-CONTROLS-AND-SIZE-UX-001: the history lives in
-  // this browser's localStorage, shared by its tabs. This page reads it after
-  // hydration, and again whenever another tab changes it (the `storage` event
-  // fires in the OTHER tabs only) or this page may have missed that (restored
-  // from the back/forward cache, or shown again). Events only refresh what is
-  // shown; what may be recorded is decided by storage alone.
+  // VIDEOFETCH-DOWNLOAD-HISTORY-CONTROLS-AND-SIZE-UX-001 (B): the history is
+  // one IndexedDB record shared by this browser's tabs; every change is one
+  // transaction (see download-history). Results arrive asynchronously, so each
+  // read or change is numbered when it starts and only a newer one replaces
+  // what is shown: a slow, older answer never overwrites a newer list.
+  function nextHistoryRequest(): number {
+    historyRequests.current += 1;
+    return historyRequests.current;
+  }
+
+  function showHistory(request: number, view: HistoryView) {
+    if (request <= historyShown.current) return;
+    historyShown.current = request;
+    setHistory(view);
+  }
+
+  // This page reads the history after hydration, and again whenever another
+  // tab may have changed it (its notice, or an older build writing its key) or
+  // this page may have missed that (restored from the back/forward cache, or
+  // shown again). Events only prompt a re-read; what may be recorded is decided
+  // inside the transaction alone. A read that fails keeps what is shown.
   useEffect(() => {
+    let active = true;
     const refresh = () => {
-      const items = storedHistory();
-      if (items) setHistory(items);
+      const request = nextHistoryRequest();
+      void refreshHistory().then((read) => {
+        if (active && read.kind === "ok") showHistory(request, read.view);
+      });
     };
     refresh();
-    const onStorage = (event: StorageEvent) => {
-      if (isHistoryStorageEvent(event)) refresh();
-    };
+    const unsubscribe = subscribeToHistoryChanges(refresh);
     const onPageShow = (event: PageTransitionEvent) => {
       if (event.persisted) refresh();
     };
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") refresh();
     };
-    window.addEventListener("storage", onStorage);
     window.addEventListener("pageshow", onPageShow);
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
-      window.removeEventListener("storage", onStorage);
+      active = false;
+      unsubscribe();
       window.removeEventListener("pageshow", onPageShow);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
@@ -176,31 +187,40 @@ function Downloader() {
     if (!finishedJob) return;
     // Once per job, in any tab. LD-4b: a reload that finds an ended job shows
     // it again, so this runs again for it — and so does a duplicated or
-    // restored tab, a Retry status, or React running effects twice. Its entry
-    // is never rewritten, and a job whose entry the person removed or cleared
-    // (or that the eight-entry limit pushed out) is never written back.
-    recordFinishedJob(finishedJob, videoRef.current, Date.now());
-    const items = storedHistory();
-    if (items) setHistory(items);
+    // restored tab, a Retry status, or React running effects twice. The
+    // transaction writes nothing for a job that is listed already, or whose
+    // entry the person removed or cleared (or the limit pushed out).
+    const request = nextHistoryRequest();
+    void recordFinishedJob(finishedJob, videoRef.current, Date.now()).then((outcome) => {
+      if (outcome.kind !== "failed") showHistory(request, outcome.view);
+    });
   }, [finishedJob]);
 
   // Removing or clearing changes this browser's list only: no request is
   // sent, and the job shown on this page — its card, its download link, the
-  // tab's reattachment record — is left exactly as it is.
-  function removeFromHistory(jobId: string): boolean {
-    const { ok } = removeHistoryItem(jobId);
-    const items = storedHistory();
-    if (items) setHistory(items);
-    if (!ok) toast.error(HISTORY_REMOVE_FAILED);
-    return ok;
+  // tab's reattachment record — is left exactly as it is. The section says
+  // what happened; a removal that changed nothing is also a toast.
+  async function removeFromHistory(jobId: string): Promise<HistoryChangeOutcome["kind"]> {
+    const request = nextHistoryRequest();
+    const outcome = await removeHistoryItem(jobId);
+    if (outcome.kind === "failed") toast.error(HISTORY_REMOVE_FAILED);
+    else showHistory(request, outcome.view);
+    return outcome.kind;
   }
 
-  function clearAllHistory(): boolean {
-    const { ok } = clearHistory(history.map((item) => item.jobId));
-    const items = storedHistory();
-    if (items) setHistory(items);
-    if (!ok) toast.error(HISTORY_CLEAR_FAILED);
-    return ok;
+  async function clearAllHistory(): Promise<HistoryChangeOutcome["kind"]> {
+    const request = nextHistoryRequest();
+    const outcome = await clearHistory(history.items.map((item) => item.jobId));
+    if (outcome.kind !== "failed") showHistory(request, outcome.view);
+    return outcome.kind;
+  }
+
+  async function deleteLeftoverHistory(): Promise<HistoryChangeOutcome["kind"]> {
+    const request = nextHistoryRequest();
+    const outcome = await deleteHistoryResidue();
+    if (outcome.kind !== "failed") showHistory(request, outcome.view);
+    if (outcome.kind !== "done") toast.error(HISTORY_RESIDUE_FAILED);
+    return outcome.kind;
   }
 
   async function handleAnalyze(nextUrl: string) {
@@ -220,14 +240,17 @@ function Downloader() {
     }
   }
 
+  // What the selector shows is what is sent (see shownSelectionId).
+  const shownId = video ? shownSelectionId(video, simpleMode, selectedId) : "";
+
   async function handleDownload() {
-    if (!video || !selectedId) return;
+    if (!video || !shownId) return;
     setStarting(true);
     dispatch({ type: "download_requested" });
     try {
       const created = await startDownload({
         url: video.webpageUrl || url,
-        formatId: selectedId,
+        formatId: shownId,
         title: video.title,
         thumbnail: video.thumbnail,
         source: video.source,
@@ -349,7 +372,7 @@ function Downloader() {
                     video={video}
                     simpleMode={simpleMode}
                     onSimpleMode={setSimpleMode}
-                    selectedId={selectedId}
+                    selectedId={shownId}
                     onSelect={setSelectedId}
                     onDownload={() => void handleDownload()}
                     downloading={starting}
@@ -381,7 +404,13 @@ function Downloader() {
           </Card>
         ) : null}
 
-        <DownloadHistory items={history} onRemove={removeFromHistory} onClear={clearAllHistory} />
+        <DownloadHistory
+          items={history.items}
+          residue={history.residue}
+          onRemove={removeFromHistory}
+          onClear={clearAllHistory}
+          onDeleteResidue={deleteLeftoverHistory}
+        />
       </div>
     </div>
   );

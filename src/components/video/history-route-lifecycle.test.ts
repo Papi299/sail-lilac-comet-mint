@@ -1,4 +1,4 @@
-import { afterEach, describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
@@ -9,38 +9,57 @@ import ts from "typescript";
 import { ACTIVE_JOB_STORAGE_KEY, writeActiveJob } from "@/lib/active-job-storage";
 import { RECENT_URLS_STORAGE_KEY, type HistoryItem, type PolledJob } from "@/lib/client-api";
 import {
-  HISTORY_EVICTED_STORAGE_KEY,
-  HISTORY_REMOVED_STORAGE_KEY,
-  HISTORY_STORAGE_KEY,
+  HISTORY_DB_NAME,
+  HISTORY_RECORD_KEY,
+  HISTORY_STORE_NAME,
+  LEGACY_HISTORY_STORAGE_KEY,
   clearHistory,
-  historyJobKey,
+  isRetired,
+  parseStoredHistory,
   recordFinishedJob,
   removeHistoryItem,
+  serializeStoredHistory,
+  type HistoryEnvironment,
+  type StoredHistory,
 } from "@/lib/download-history";
+import { FakeBroadcastHub, FakeIndexedDB, quotaExceeded } from "@/lib/download-history.fixtures";
 import {
   CLEAR_HISTORY_TITLE,
   HISTORY_CLEAR_FAILED,
+  HISTORY_CLEARED_INCOMPLETE_STATUS,
   HISTORY_CLEARED_STATUS,
   HISTORY_EMPTY,
   HISTORY_REMOVE_FAILED,
+  HISTORY_RESIDUE_ACTION,
+  HISTORY_RESIDUE_DELETED_STATUS,
+  HISTORY_RESIDUE_FAILED,
+  HISTORY_RESIDUE_NOTICE,
+  historyRemoveIncompleteStatus,
   historyRemovedStatus,
 } from "@/lib/download-history-ui";
 import { historyEntryForJob } from "@/lib/downloader-state";
 import { polledJob } from "@/lib/job-status-poll.fixtures";
 
 /**
- * VIDEOFETCH-DOWNLOAD-HISTORY-CONTROLS-AND-SIZE-UX-001 — the download history's
- * lifecycle through the REAL `/` page.
+ * VIDEOFETCH-DOWNLOAD-HISTORY-CONTROLS-AND-SIZE-UX-001 (B) — the download
+ * history's lifecycle through the REAL `/` page.
  *
  * The page (`Home`: the access gate around the downloader) is mounted by React
  * 19's own client renderer in development mode, as in
  * private-access-gate-lifecycle.test.ts, whose minimal DOM double is copied
  * below unchanged. So the route's own effects do everything: the LD-4b restore,
  * the status poller, the finished-job effect that records history, and the
- * listeners that refresh the list. Only `fetch`, the two storages and the
- * window's listener registry are doubles: every request is recorded, every
- * storage write is logged, and a `storage` event is delivered exactly as a
- * browser delivers it to the OTHER tabs.
+ * listeners that refresh the list. Only `fetch`, the storages and the window's
+ * listener registry are doubles: every request is recorded, every
+ * localStorage write is logged, and the history's IndexedDB is the in-memory
+ * FakeIndexedDB (download-history.fixtures.ts), fresh for every test, whose
+ * committed bytes the tests read directly.
+ *
+ * ANOTHER TAB is a second store environment over the same database: its
+ * changes are real transactions, and its notice reaches this page through the
+ * channel exactly as a browser delivers a BroadcastChannel message. An OLDER
+ * BUILD's tab is a write to `videofetch:history` followed by the `storage`
+ * event a browser delivers to the other tabs.
  *
  * What a person does on the page is a click (or a typed value) on the page's
  * own controls, delivered to React's listeners on the root as in the gate test.
@@ -48,9 +67,7 @@ import { polledJob } from "@/lib/job-status-poll.fixtures";
  * `@/components/ui/alert-dialog` for history-route-lifecycle.dialog-double.tsx
  * (same parts, same open/confirm/cancel behaviour, rendered inline): the clear
  * confirm runs through the real section and the real page handler. Focus,
- * Escape and layout are checked in a real browser (the review kit). A change
- * made in ANOTHER tab is the storage function itself, followed by that tab's
- * storage event.
+ * Escape and layout are checked in a real browser (the review kit).
  */
 
 const DIALOG_DOUBLE = new URL("./history-route-lifecycle.dialog-double.tsx", import.meta.url).href;
@@ -310,11 +327,14 @@ class LoggedStorage implements Storage {
 class FakeIFrameElement {}
 
 // ----------------------------------------------------------------------------
-// This file's own doubles: failing storage, a window with a listener registry.
+// This file's own doubles: localStorage that can fail, a window with a listener
+// registry, and — fresh for every test — the history's IndexedDB and the tabs'
+// channel.
 
-/** localStorage of this browser profile, shared by its tabs; writes can be made to fail. */
+/** localStorage of this browser profile, shared by its tabs; reads, writes and deletions can be made to fail. */
 class BrowserStorage extends LoggedStorage {
   readonly failSet = new Set<string>();
+  readonly failRemove = new Set<string>();
   /** When true, every read throws (the window still hands the store out). */
   failGet = false;
   readAttempts = 0;
@@ -328,6 +348,21 @@ class BrowserStorage extends LoggedStorage {
   setItem(key: string, value: string): void {
     if (this.failSet.has(key)) throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
     super.setItem(key, value);
+  }
+
+  removeItem(key: string): void {
+    if (this.failRemove.has(key)) throw new DOMException("The operation is insecure.", "SecurityError");
+    super.removeItem(key);
+  }
+
+  /** Every key and its raw value, past any injected failure: what the browser keeps on disk. */
+  contents(): string {
+    const out: string[] = [];
+    for (let i = 0; i < this.length; i += 1) {
+      const key = this.key(i);
+      if (key !== null) out.push(`${key}=${super.getItem(key)}`);
+    }
+    return out.join("\n");
   }
 }
 
@@ -373,6 +408,45 @@ fakeDocument.defaultView = fakeWindow;
 Object.assign(globalThis, { window: fakeWindow, document: fakeDocument, IS_REACT_ACT_ENVIRONMENT: true });
 Object.defineProperty(globalThis, "sessionStorage", { value: tabSession, configurable: true, writable: true });
 Object.defineProperty(globalThis, "localStorage", { get: () => fakeWindow.localStorage, configurable: true });
+
+let idb = new FakeIndexedDB();
+let hub = new FakeBroadcastHub();
+const otherTabs = new Map<string, HistoryEnvironment>();
+
+/** A fresh profile's history storage: THIS tab's `indexedDB` and `BroadcastChannel` are the page's globals. */
+function freshHistoryStorage(): void {
+  idb = new FakeIndexedDB();
+  hub = new FakeBroadcastHub();
+  otherTabs.clear();
+  Object.defineProperty(globalThis, "indexedDB", { value: idb.tab("this tab"), configurable: true, writable: true });
+  Object.defineProperty(globalThis, "BroadcastChannel", {
+    value: hub.constructorFor("this tab"),
+    configurable: true,
+    writable: true,
+  });
+}
+freshHistoryStorage();
+beforeEach(freshHistoryStorage);
+
+/** Another tab of this profile: its own connection and channel over the same database. */
+function anotherTab(name = "another tab"): HistoryEnvironment {
+  let env = otherTabs.get(name);
+  if (!env) {
+    env = {
+      indexedDB: idb.tab(name),
+      localStorage: browserLocal,
+      BroadcastChannel: hub.constructorFor(name) as unknown as HistoryEnvironment["BroadcastChannel"],
+      now: () => Date.now(),
+    };
+    otherTabs.set(name, env);
+  }
+  return env;
+}
+
+/** Another tab whose notice never reaches this page (it was frozen, or the page missed it). */
+function unheardTab(): HistoryEnvironment {
+  return { ...anotherTab("unheard tab"), BroadcastChannel: null };
+}
 
 // ----------------------------------------------------------------------------
 // The network: private access answers "development bypass"; status reads are
@@ -423,6 +497,7 @@ const X = id(0xa1);
 const Y = id(0xb2);
 const Z = id(0xc3);
 const RUNNING = id(0xd4);
+const W = id(0xe5);
 
 const jobFor = (jobId: string, status: PolledJob["status"]) =>
   polledJob(status, { jobId, title: `Title ${jobId.slice(-2)}`, thumbnail: null });
@@ -468,8 +543,15 @@ function holdStatus(
   };
 }
 
+/** The history as a committed transaction left it (no notice to any page). */
 function storeHistory(items: HistoryItem[]): void {
-  browserLocal.setItem(HISTORY_STORAGE_KEY, JSON.stringify(items));
+  const state: StoredHistory = { items, retired: [], retiredEarlier: [], retiredSince: null };
+  idb.seed(HISTORY_DB_NAME, HISTORY_STORE_NAME, HISTORY_RECORD_KEY, serializeStoredHistory(state));
+}
+
+/** What an older build keeps under `videofetch:history` (localStorage). */
+function storeLegacy(items: unknown): void {
+  browserLocal.setItem(LEGACY_HISTORY_STORAGE_KEY, JSON.stringify(items));
   browserLocal.writes.length = 0;
 }
 
@@ -478,7 +560,38 @@ function rememberJob(jobId: string): void {
   tabSession.writes.length = 0;
 }
 
+/** The committed record, parsed. */
+function stored(): StoredHistory {
+  const state = parseStoredHistory(idb.committed(HISTORY_DB_NAME, HISTORY_STORE_NAME, HISTORY_RECORD_KEY));
+  assert.ok(state, "the stored record is readable");
+  return state;
+}
+const storedIds = (): string[] => stored().items.map((item) => item.jobId);
+/** The committed record's bytes (null when none was ever written): "nothing was rewritten" checks. */
+const recordJson = () => JSON.stringify(idb.committed(HISTORY_DB_NAME, HISTORY_STORE_NAME, HISTORY_RECORD_KEY) ?? null);
+
+/** No trace of a job's details in the history storage — the record and localStorage, raw. */
+function assertDetailsGone(jobId: string, title: string): void {
+  const everything = idb.dump() + "\n" + browserLocal.contents();
+  assert.ok(!everything.includes(jobId), `${title}: its job id is stored nowhere`);
+  assert.ok(!everything.includes(`"${title}"`), `${title}: its title is stored nowhere`);
+}
+
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** Lets the history store's transactions and React's updates finish (the store's tasks wait while a test holds them). */
+async function drainInsideAct(): Promise<void> {
+  for (let i = 0; i < 4; i += 1) {
+    if (!idb.held) await idb.settle();
+    await pause(1);
+  }
+}
+
+async function flush(): Promise<void> {
+  await act(async () => {
+    await drainInsideAct();
+  });
+}
 
 async function settle(ms = 0): Promise<void> {
   await act(async () => {
@@ -508,6 +621,7 @@ async function loadPage(options: { strict?: boolean } = {}): Promise<Page> {
     root.render(page);
   });
   await waitFor(() => container.textContent.includes("Download videos"), "the downloader to show");
+  await flush();
   return {
     container,
     text: () => container.textContent,
@@ -549,7 +663,15 @@ function downloadHref(page: Page): string | null {
   return link?.getAttribute("href") ?? null;
 }
 
-/** A pointer click (detail 1), delivered to React's listeners on the root container. */
+/** The text of the history section's status region (what assistive technology announces). */
+function announced(page: Page): string {
+  const [section] = findAll(page.container, (e) => e.tagName === "SECTION" && e.getAttribute("aria-labelledby") !== null);
+  if (!section) return "";
+  const [status] = findAll(section, (e) => e.getAttribute("role") === "status");
+  return status?.textContent ?? "";
+}
+
+/** A pointer click (detail 1), delivered to React's listeners on the root container; then the store settles. */
 async function click(page: Page, target: FakeElement): Promise<void> {
   const event = {
     type: "click",
@@ -577,6 +699,7 @@ async function click(page: Page, target: FakeElement): Promise<void> {
       }
     }
     await pause(0);
+    await drainInsideAct();
   });
 }
 
@@ -613,18 +736,19 @@ async function typeInto(page: Page, input: FakeElement, value: string): Promise<
   });
 }
 
-/** Another tab changed `key` in this profile's localStorage: the event this window receives. */
+/** A `storage` event as a browser delivers it to the OTHER tabs (here: an older build wrote its key). */
 async function storageEventFromAnotherTab(key: string | null, storageArea: Storage = browserLocal): Promise<void> {
   await windowEvent({ type: "storage", key, storageArea, newValue: null, oldValue: null, url: "" });
 }
 
-/** An event delivered to the window's listeners (storage, pageshow, …). */
+/** An event delivered to the window's listeners (storage, pageshow, …); then the store settles. */
 async function windowEvent(event: { type: string } & Record<string, unknown>): Promise<void> {
   await act(async () => {
     for (const entry of [...windowListeners]) {
       if (entry.type === event.type) entry.listener(event);
     }
     await pause(0);
+    await drainInsideAct();
   });
 }
 
@@ -636,6 +760,7 @@ async function visibility(state: "hidden" | "visible"): Promise<void> {
       if (entry.type === "visibilitychange") entry.listener({ type: "visibilitychange" });
     }
     await pause(0);
+    await drainInsideAct();
   });
 }
 
@@ -663,15 +788,14 @@ function dialogButton(page: Page, label: string): FakeElement {
   return button;
 }
 
-const historyWrites = () => browserLocal.writes.filter((w) => w.includes(HISTORY_STORAGE_KEY) && !w.includes(":v1"));
-const storedIds = (): string[] => JSON.parse(browserLocal.getItem(HISTORY_STORAGE_KEY) ?? "[]").map((i: HistoryItem) => i.jobId);
-const listed = (key: string): string[] => (JSON.parse(browserLocal.getItem(key) ?? '{"keys":[]}') as { keys: string[] }).keys;
-
 /** Only access checks and status reads: removing, clearing and recording send nothing. */
 function assertOnlyReads(): void {
   const others = network.requests.filter((r) => r !== "GET /api/access/session" && !/^GET \/api\/download\/[0-9a-f]{32}\/status$/.test(r));
   assert.deepEqual(others, [], "no request other than access checks and status reads");
 }
+
+/** This tab's readwrite transactions so far (each is one change it asked the store for). */
+const thisTabChanges = () => idb.log.filter((line) => /^begin \d+ readwrite \S+ this tab$/.test(line)).length;
 
 afterEach(async () => {
   for (const root of mounted) {
@@ -686,6 +810,7 @@ afterEach(async () => {
   tabSession.failRemove = false;
   browserLocal.reset();
   browserLocal.failSet.clear();
+  browserLocal.failRemove.clear();
   browserLocal.failGet = false;
   localBlocked = false;
   delete (fakeDocument as unknown as { visibilityState?: string }).visibilityState;
@@ -697,12 +822,14 @@ afterEach(async () => {
 describe("a removed entry never comes back through the page's own paths", () => {
   it("baseline (LD-4b): a reload that finds a recorded ready job shows it again and leaves its entry as it is", async () => {
     storeHistory([entryFor(X)]);
+    const before = recordJson();
     rememberJob(X);
     answers(X, "ready");
     const page = await loadPage();
     await waitFor(() => page.text().includes("Your video is ready"), "the restored job");
+    await flush();
     assert.deepEqual(shownHistory(page), ["Title a1"]);
-    assert.deepEqual(historyWrites(), [], "its entry is not rewritten");
+    assert.equal(recordJson(), before, "its entry is not rewritten");
     assertOnlyReads();
   });
 
@@ -720,10 +847,12 @@ describe("a removed entry never comes back through the page's own paths", () => 
       tabSession.writes.length = 0;
 
       await click(page, removeButton(page, "Title a1"));
-      // Decisive first: stored, shown, nothing else touched.
+      // Decisive first: committed, its details gone from the raw storage, shown, nothing else touched.
       assert.deepEqual(storedIds(), [Y]);
-      assert.deepEqual(listed(HISTORY_REMOVED_STORAGE_KEY), [historyJobKey(X)]);
+      assert.ok(isRetired(stored(), X), "its fingerprint is retired in the same record");
+      assertDetailsGone(X, "Title a1");
       assert.deepEqual(shownHistory(page), ["Title b2"]);
+      assert.equal(announced(page), historyRemovedStatus("Title a1"));
       assert.equal(downloadHref(page), link, "the ready link is untouched");
       assert.ok(page.text().includes("Your video is ready"), "the job is still shown");
       assert.deepEqual(tabSession.writes, [], "the tab's reattachment record is untouched");
@@ -731,14 +860,14 @@ describe("a removed entry never comes back through the page's own paths", () => 
       const statusReadsBefore = network.requests.length;
 
       await page.unmount();
-      browserLocal.writes.length = 0;
+      const before = recordJson();
       const reloaded = await loadPage({ strict });
       await waitFor(() => reloaded.text().includes("Your video is ready"), "the job restored again");
+      await flush();
       assert.ok(network.requests.length > statusReadsBefore, "the reload read the job's status again");
       assert.equal(downloadHref(reloaded), link);
       assert.deepEqual(shownHistory(reloaded), ["Title b2"]);
-      assert.deepEqual(historyWrites(), [], "the restored job was not written back");
-      assert.deepEqual(storedIds(), [Y]);
+      assert.equal(recordJson(), before, "the restored job was not written back");
       assertOnlyReads();
     });
   }
@@ -754,26 +883,25 @@ describe("a removed entry never comes back through the page's own paths", () => 
       assert.deepEqual(storedIds(), []);
       assert.ok(page.text().includes(HISTORY_EMPTY), "the emptied list says so");
       await page.unmount();
-      browserLocal.writes.length = 0;
+      const before = recordJson();
       const reloaded = await loadPage();
       await waitFor(() => network.requests.filter((r) => r.endsWith(`${Z}/status`)).length >= 2, "the second status read");
-      await settle(20);
-      assert.deepEqual(historyWrites(), []);
+      await flush();
+      assert.equal(recordJson(), before);
       assert.deepEqual(shownHistory(reloaded), []);
     });
   }
 
-  it("the same tab duplicated (its session copied) after a clear: nothing is put back", async () => {
+  it("the same tab duplicated (its session copied) after a clear in another tab: nothing is put back", async () => {
     storeHistory([entryFor(X), entryFor(Y)]);
     rememberJob(X);
     answers(X, "ready");
-    // The clear happened elsewhere, before this copy of the tab loads.
-    assert.deepEqual(clearHistory([X, Y], browserLocal), { ok: true });
-    browserLocal.writes.length = 0;
+    assert.equal((await clearHistory([X, Y], anotherTab())).kind, "done");
+    const before = recordJson();
     const page = await loadPage();
     await waitFor(() => page.text().includes("Your video is ready"), "the restored job");
-    await settle(20);
-    assert.deepEqual(historyWrites(), []);
+    await flush();
+    assert.equal(recordJson(), before);
     assert.deepEqual(shownHistory(page), []);
     assert.ok(!page.text().includes(HISTORY_EMPTY), "a page that loads with no history shows no section");
   });
@@ -782,15 +910,15 @@ describe("a removed entry never comes back through the page's own paths", () => 
     storeHistory(Array.from({ length: 8 }, (_, n) => entryFor(id(0x100 + n))));
     // X ends in another tab: X is recorded and the oldest entry is pushed out.
     const oldest = id(0x107);
-    assert.equal(recordFinishedJob(jobFor(X, "ready"), null, 1, browserLocal), "recorded");
-    assert.deepEqual(listed(HISTORY_EVICTED_STORAGE_KEY), [historyJobKey(oldest)]);
+    assert.equal((await recordFinishedJob(jobFor(X, "ready"), null, 1, anotherTab())).kind, "recorded");
+    assert.ok(isRetired(stored(), oldest));
     rememberJob(oldest);
     answers(oldest, "ready");
-    browserLocal.writes.length = 0;
+    const before = recordJson();
     const page = await loadPage();
     await waitFor(() => page.text().includes("Your video is ready"), "the restored job");
-    await settle(20);
-    assert.deepEqual(historyWrites(), []);
+    await flush();
+    assert.equal(recordJson(), before);
     assert.ok(!storedIds().includes(oldest));
   });
 
@@ -800,7 +928,8 @@ describe("a removed entry never comes back through the page's own paths", () => 
     const page = await loadPage();
     await waitFor(() => network.requests.some((r) => r.endsWith(`${Z}/status`)), "a status read");
     await settle(50);
-    assert.deepEqual(historyWrites(), [], "a 500 is not an outcome");
+    await flush();
+    assert.equal(recordJson(), "null", "a 500 is not an outcome");
     await page.unmount();
 
     tabSession.reset();
@@ -808,7 +937,8 @@ describe("a removed entry never comes back through the page's own paths", () => 
     // No plan for Y: the status route answers NOT_FOUND.
     const second = await loadPage();
     await waitFor(() => second.text().includes("no longer available"), "the restore notice");
-    assert.deepEqual(historyWrites(), [], "NOT_FOUND is not an outcome");
+    await flush();
+    assert.equal(recordJson(), "null", "NOT_FOUND is not an outcome");
   });
 });
 
@@ -823,38 +953,38 @@ describe("answers that arrive after the person acted", () => {
     // The person removes X from the list while the page is still restoring it.
     await click(page, removeButton(page, "Title a1"));
     assert.deepEqual(storedIds(), [Y]);
-    browserLocal.writes.length = 0;
+    const before = recordJson();
     await status.release("ready");
     await waitFor(() => page.text().includes("Your video is ready"), "the late answer to be shown");
-    await settle(20);
-    assert.deepEqual(historyWrites(), [], "the late terminal answer did not write X back");
+    await flush();
+    assert.equal(recordJson(), before, "the late terminal answer did not write X back");
     assert.deepEqual(shownHistory(page), ["Title b2"]);
   });
 
-  it("an answer in flight when history was cleared: a job already recorded stays cleared", async () => {
+  it("an answer in flight when another tab cleared the history: a job already recorded stays cleared", async () => {
     storeHistory([entryFor(X)]);
     rememberJob(X);
     const status = holdStatus(X);
     const page = await loadPage();
     await waitFor(() => network.requests.some((r) => r.endsWith(`${X}/status`)), "the status read in flight");
-    assert.deepEqual(clearHistory([X], browserLocal), { ok: true });
-    await storageEventFromAnotherTab(HISTORY_STORAGE_KEY);
-    browserLocal.writes.length = 0;
+    assert.equal((await clearHistory([X], anotherTab())).kind, "done");
+    await flush();
+    const before = recordJson();
     await status.release("cancelled");
     await waitFor(() => page.text().includes("cancel"), "the late answer to be shown");
-    await settle(20);
-    assert.deepEqual(historyWrites(), []);
+    await flush();
+    assert.equal(recordJson(), before);
     assert.deepEqual(shownHistory(page), []);
   });
 
-  it("an answer in flight when history was cleared: a job never recorded before is recorded", async () => {
+  it("an answer in flight when another tab cleared the history: a job never recorded before is recorded", async () => {
     storeHistory([entryFor(X)]);
     rememberJob(Z);
     const status = holdStatus(Z);
     const page = await loadPage();
     await waitFor(() => network.requests.some((r) => r.endsWith(`${Z}/status`)), "the status read in flight");
-    assert.deepEqual(clearHistory([X], browserLocal), { ok: true });
-    await storageEventFromAnotherTab(HISTORY_STORAGE_KEY);
+    assert.equal((await clearHistory([X], anotherTab())).kind, "done");
+    await flush();
     await status.release("ready");
     await waitFor(() => shownHistory(page).length === 1, "the outcome to be recorded");
     assert.deepEqual(storedIds(), [Z]);
@@ -871,24 +1001,109 @@ describe("new outcomes are still recorded", () => {
     const page = await loadPage();
     await waitFor(() => page.text().includes("Title d4"), "the running job");
     await waitFor(() => network.requests.filter((r) => r.endsWith(`${RUNNING}/status`)).length >= 2, "the next read in flight", 3_000);
-    // History is cleared (in this or another tab) while the job runs.
-    assert.deepEqual(clearHistory([X], browserLocal), { ok: true });
-    await storageEventFromAnotherTab(HISTORY_STORAGE_KEY);
+    // History is cleared in another tab while the job runs.
+    assert.equal((await clearHistory([X], anotherTab())).kind, "done");
+    await flush();
     assert.deepEqual(shownHistory(page), []);
     await status.release("ready");
     await waitFor(() => page.text().includes("Your video is ready"), "the job to end");
     await waitFor(() => shownHistory(page).length === 1, "the outcome to be recorded");
     assert.deepEqual(storedIds(), [RUNNING]);
     assert.deepEqual(shownHistory(page), ["Title d4"]);
-    // Observed again (a reload): still one entry.
+    // Observed again (a reload): still one entry, nothing rewritten.
     await page.unmount();
-    browserLocal.writes.length = 0;
+    const before = recordJson();
     const reloaded = await loadPage();
     await waitFor(() => reloaded.text().includes("Your video is ready"), "the restored job");
-    await settle(20);
-    assert.deepEqual(historyWrites(), []);
+    await flush();
+    assert.equal(recordJson(), before);
     assert.deepEqual(storedIds(), [RUNNING]);
     assertOnlyReads();
+  });
+});
+
+describe("clearing while this page's own download runs", () => {
+  it("cleared from this page while its own download runs: the job is recorded when it ends, after the clear", async () => {
+    storeHistory([entryFor(X)]);
+    rememberJob(RUNNING);
+    const status = holdStatus(RUNNING, { first: "downloading" });
+    const page = await loadPage();
+    await waitFor(() => page.text().includes("Title d4"), "the running job");
+    await waitFor(() => network.requests.filter((r) => r.endsWith(`${RUNNING}/status`)).length >= 2, "the next read in flight", 3_000);
+    await click(page, buttonByText(page, "Clear history")!);
+    await click(page, dialogButton(page, "Clear history"));
+    assert.deepEqual(storedIds(), []);
+    assert.ok(!isRetired(stored(), RUNNING), "a running job has no entry, so nothing about it is retired");
+    assert.ok(page.text().includes("Title d4"), "the running download is untouched");
+    await status.release("ready");
+    await waitFor(() => page.text().includes("Your video is ready"), "the job to end");
+    await waitFor(() => shownHistory(page).length === 1, "the outcome to be recorded");
+    assert.deepEqual(storedIds(), [RUNNING]);
+    assertOnlyReads();
+  });
+});
+
+describe("removing from this page", () => {
+  it("a removal that cannot be stored keeps the entry, says so, announces nothing and changes nothing", async () => {
+    storeHistory([entryFor(X), entryFor(Y)]);
+    const page = await loadPage();
+    const before = recordJson();
+    idb.hooks.put = () => quotaExceeded();
+    const errors = await toastErrors(() => click(page, removeButton(page, "Title a1")));
+    assert.deepEqual(errors, [HISTORY_REMOVE_FAILED]);
+    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"]);
+    assert.equal(recordJson(), before, "the stored record is byte-identical");
+    assert.equal(announced(page), "", "no success is announced");
+    idb.hooks.put = undefined;
+    await click(page, removeButton(page, "Title a1"));
+    assert.deepEqual(storedIds(), [Y], "the same control works once storage does");
+  });
+
+  it("an older version's copy that cannot be deleted: 'incomplete', a notice that survives a reload, and a way to delete it", async () => {
+    storeLegacy([entryFor(X), entryFor(Y)]);
+    browserLocal.failRemove.add(LEGACY_HISTORY_STORAGE_KEY);
+    const page = await loadPage();
+    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"], "imported from the older version's key");
+    assert.ok(!page.text().includes(HISTORY_RESIDUE_NOTICE), "nothing removed yet: nothing left over");
+
+    const errors = await toastErrors(() => click(page, removeButton(page, "Title a1")));
+    assert.deepEqual(errors, []);
+    assert.deepEqual(storedIds(), [Y]);
+    assert.ok(isRetired(stored(), X));
+    assert.equal(announced(page), historyRemoveIncompleteStatus("Title a1"), "not announced as fully removed");
+    assert.ok(page.text().includes(HISTORY_RESIDUE_NOTICE));
+    assert.deepEqual(shownHistory(page), ["Title b2"]);
+
+    await page.unmount();
+    const reloaded = await loadPage();
+    assert.ok(reloaded.text().includes(HISTORY_RESIDUE_NOTICE), "a reload still says details are left");
+    assert.deepEqual(shownHistory(reloaded), ["Title b2"], "and does not bring the entry back");
+
+    const stillFailing = await toastErrors(() => click(reloaded, buttonByText(reloaded, HISTORY_RESIDUE_ACTION)!));
+    assert.deepEqual(stillFailing, [HISTORY_RESIDUE_FAILED]);
+    assert.ok(reloaded.text().includes(HISTORY_RESIDUE_NOTICE), "still offered while the details are there");
+
+    browserLocal.failRemove.clear();
+    await click(reloaded, buttonByText(reloaded, HISTORY_RESIDUE_ACTION)!);
+    assert.equal(announced(reloaded), HISTORY_RESIDUE_DELETED_STATUS);
+    assert.ok(!reloaded.text().includes(HISTORY_RESIDUE_NOTICE));
+    assert.equal(browserLocal.getItem(LEGACY_HISTORY_STORAGE_KEY), null);
+    assertDetailsGone(X, "Title a1");
+  });
+
+  it("a second press while the first removal is still being stored changes nothing more", async () => {
+    storeHistory([entryFor(X), entryFor(Y)]);
+    const page = await loadPage();
+    const before = thisTabChanges();
+    const button = removeButton(page, "Title a1");
+    idb.hold();
+    await click(page, button);
+    await click(page, button);
+    idb.release();
+    await flush();
+    assert.equal(thisTabChanges() - before, 1, "one change was asked for");
+    assert.deepEqual(storedIds(), [Y]);
+    assert.equal(announced(page), historyRemovedStatus("Title a1"));
   });
 });
 
@@ -896,21 +1111,22 @@ describe("clearing the history from this page", () => {
   it("the confirm clears every entry stored or shown, announces it, and the list says it is empty", async () => {
     storeHistory([entryFor(X), entryFor(Y), entryFor(Z)]);
     const page = await loadPage();
-    // Another tab's write dropped Z from storage without an event reaching this
-    // page (an older copy of the list): Z is still shown here.
-    browserLocal.setItem(HISTORY_STORAGE_KEY, JSON.stringify([entryFor(X), entryFor(Y)]));
-    browserLocal.writes.length = 0;
+    // A change this page was not told about dropped Z (it is still shown here).
+    storeHistory([entryFor(X), entryFor(Y)]);
     assert.deepEqual(shownHistory(page), ["Title a1", "Title b2", "Title c3"]);
+    const before = recordJson();
     await click(page, buttonByText(page, "Clear history")!);
     assert.ok(page.text().includes(CLEAR_HISTORY_TITLE), "asks first");
-    assert.deepEqual(browserLocal.writes, [], "nothing changes before the confirm");
+    assert.equal(recordJson(), before, "nothing changes before the confirm");
     const errors = await toastErrors(() => click(page, dialogButton(page, "Clear history")));
     assert.deepEqual(errors, []);
-    assert.deepEqual(browserLocal.writes, [`set ${HISTORY_REMOVED_STORAGE_KEY}`, `remove ${HISTORY_STORAGE_KEY}`]);
-    assert.deepEqual(new Set(listed(HISTORY_REMOVED_STORAGE_KEY)), new Set([X, Y, Z].map(historyJobKey)), "every shown entry, even one storage no longer held");
+    assert.deepEqual(storedIds(), []);
+    for (const jobId of [X, Y, Z]) assert.ok(isRetired(stored(), jobId), "every shown entry, even one storage no longer held");
+    assertDetailsGone(X, "Title a1");
+    assertDetailsGone(Y, "Title b2");
     assert.deepEqual(shownHistory(page), []);
     assert.ok(page.text().includes(HISTORY_EMPTY));
-    assert.ok(page.text().includes(HISTORY_CLEARED_STATUS), "announced");
+    assert.equal(announced(page), HISTORY_CLEARED_STATUS);
     assert.ok(!page.text().includes(CLEAR_HISTORY_TITLE), "the confirmation closed");
     assert.deepEqual(tabSession.writes, [], "nothing in the tab's session storage");
     assertOnlyReads();
@@ -919,25 +1135,80 @@ describe("clearing the history from this page", () => {
   it("Cancel changes nothing", async () => {
     storeHistory([entryFor(X), entryFor(Y)]);
     const page = await loadPage();
+    const before = recordJson();
     await click(page, buttonByText(page, "Clear history")!);
     await click(page, dialogButton(page, "Cancel"));
     assert.ok(!page.text().includes(CLEAR_HISTORY_TITLE), "closed");
-    assert.deepEqual(browserLocal.writes, []);
+    assert.equal(recordJson(), before);
     assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"]);
-    assert.ok(!page.text().includes(HISTORY_CLEARED_STATUS));
+    assert.equal(announced(page), "");
   });
 
-  it("a clear that cannot be stored keeps the list, says so, and announces nothing", async () => {
+  it("a clear that cannot be stored keeps the dialog open with the reason, changes nothing, and can be tried again", async () => {
     storeHistory([entryFor(X), entryFor(Y)]);
     const page = await loadPage();
-    browserLocal.failSet.add(HISTORY_REMOVED_STORAGE_KEY);
+    const before = recordJson();
+    idb.hooks.put = () => quotaExceeded();
     await click(page, buttonByText(page, "Clear history")!);
     const errors = await toastErrors(() => click(page, dialogButton(page, "Clear history")));
-    assert.deepEqual(errors, [HISTORY_CLEAR_FAILED]);
+    assert.deepEqual(errors, [], "said in the dialog, not behind it");
+    assert.ok(page.text().includes(CLEAR_HISTORY_TITLE), "the dialog stays open");
+    assert.ok(page.text().includes(HISTORY_CLEAR_FAILED));
     assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"]);
-    assert.deepEqual(storedIds(), [X, Y]);
-    assert.ok(!page.text().includes(HISTORY_CLEARED_STATUS), "no success is announced");
-    assert.ok(!page.text().includes(HISTORY_EMPTY));
+    assert.equal(recordJson(), before);
+    assert.equal(announced(page), "", "no success is announced");
+    idb.hooks.put = undefined;
+    await click(page, dialogButton(page, "Clear history"));
+    assert.deepEqual(storedIds(), []);
+    assert.equal(announced(page), HISTORY_CLEARED_STATUS);
+    assert.ok(!page.text().includes(CLEAR_HISTORY_TITLE));
+  });
+
+  it("a clear whose older-version copy cannot be deleted is announced as incomplete and offers to delete it", async () => {
+    storeLegacy([entryFor(X), entryFor(Y)]);
+    browserLocal.failRemove.add(LEGACY_HISTORY_STORAGE_KEY);
+    const page = await loadPage();
+    await click(page, buttonByText(page, "Clear history")!);
+    await click(page, dialogButton(page, "Clear history"));
+    assert.deepEqual(storedIds(), []);
+    assert.equal(announced(page), HISTORY_CLEARED_INCOMPLETE_STATUS);
+    assert.ok(page.text().includes(HISTORY_EMPTY));
+    assert.ok(page.text().includes(HISTORY_RESIDUE_NOTICE));
+    assert.ok(!page.text().includes(CLEAR_HISTORY_TITLE), "the list was cleared: the dialog closed");
+    browserLocal.failRemove.clear();
+    await click(page, buttonByText(page, HISTORY_RESIDUE_ACTION)!);
+    assert.ok(!page.text().includes(HISTORY_RESIDUE_NOTICE));
+    assertDetailsGone(X, "Title a1");
+    assertDetailsGone(Y, "Title b2");
+  });
+
+  it("a job another tab records while the dialog is open is cleared by the confirm; one recorded after it stays", async () => {
+    storeHistory([entryFor(X)]);
+    const page = await loadPage();
+    await click(page, buttonByText(page, "Clear history")!);
+    assert.equal((await recordFinishedJob(jobFor(Z, "ready"), null, 2, anotherTab())).kind, "recorded");
+    await flush();
+    assert.deepEqual(shownHistory(page), ["Title c3", "Title a1"], "the list behind the dialog follows the store");
+    await click(page, dialogButton(page, "Clear history"));
+    assert.deepEqual(storedIds(), []);
+    assert.ok(isRetired(stored(), Z), "recorded before the clear committed: cleared");
+    assert.equal((await recordFinishedJob(jobFor(W, "ready"), null, 3, anotherTab())).kind, "recorded");
+    await flush();
+    assert.deepEqual(shownHistory(page), ["Title e5"], "recorded after the clear: kept");
+  });
+
+  it("another tab clearing while the dialog is open: the confirm still completes and the dialog closes", async () => {
+    storeHistory([entryFor(X), entryFor(Y)]);
+    const page = await loadPage();
+    await click(page, buttonByText(page, "Clear history")!);
+    assert.equal((await clearHistory([], anotherTab())).kind, "done");
+    await flush();
+    assert.deepEqual(shownHistory(page), []);
+    assert.ok(page.text().includes(CLEAR_HISTORY_TITLE), "still open");
+    await click(page, dialogButton(page, "Clear history"));
+    assert.ok(!page.text().includes(CLEAR_HISTORY_TITLE));
+    assert.equal(announced(page), HISTORY_CLEARED_STATUS);
+    assert.ok(page.text().includes(HISTORY_EMPTY));
   });
 });
 
@@ -962,12 +1233,12 @@ describe("announcements", () => {
   });
 });
 
-describe("pages that missed other tabs' events", () => {
+describe("pages that missed other tabs' notices", () => {
   it("a page restored from the back/forward cache re-reads the list; an ordinary pageshow does not need to", async () => {
     storeHistory([entryFor(X), entryFor(Y)]);
     const page = await loadPage();
-    // Another tab removed X while this page was frozen: no storage event reached it.
-    assert.deepEqual(removeHistoryItem(X, browserLocal), { ok: true });
+    assert.equal((await removeHistoryItem(X, unheardTab())).kind, "done");
+    await flush();
     await windowEvent({ type: "pageshow", persisted: false });
     assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"]);
     await windowEvent({ type: "pageshow", persisted: true });
@@ -977,7 +1248,8 @@ describe("pages that missed other tabs' events", () => {
   it("a tab shown again re-reads the list; hiding it does not", async () => {
     storeHistory([entryFor(X), entryFor(Y)]);
     const page = await loadPage();
-    assert.deepEqual(clearHistory([], browserLocal), { ok: true });
+    assert.equal((await clearHistory([], unheardTab())).kind, "done");
+    await flush();
     await visibility("hidden");
     assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"]);
     await visibility("visible");
@@ -987,23 +1259,32 @@ describe("pages that missed other tabs' events", () => {
 });
 
 describe("other tabs", () => {
-  it("a removal in another tab reaches this page through the storage event; unrelated events change nothing", async () => {
+  it("another tab's removal reaches this page through its notice", async () => {
     storeHistory([entryFor(X), entryFor(Y), entryFor(Z)]);
     const page = await loadPage();
     assert.deepEqual(shownHistory(page), ["Title a1", "Title b2", "Title c3"]);
-    assert.deepEqual(removeHistoryItem(Y, browserLocal), { ok: true });
-    await storageEventFromAnotherTab("vf-theme");
-    await storageEventFromAnotherTab(HISTORY_REMOVED_STORAGE_KEY, tabSession);
-    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2", "Title c3"], "not a history event: nothing re-read");
-    await storageEventFromAnotherTab(HISTORY_REMOVED_STORAGE_KEY);
+    assert.equal((await removeHistoryItem(Y, anotherTab())).kind, "done");
+    await flush();
     assert.deepEqual(shownHistory(page), ["Title a1", "Title c3"]);
+    assert.ok(hub.posted.every(([, message]) => message === "changed"), "notices carry no history contents");
+  });
+
+  it("storage events re-read the list only for the older version's key in this profile's localStorage", async () => {
+    storeHistory([entryFor(X), entryFor(Y)]);
+    const page = await loadPage();
+    assert.equal((await removeHistoryItem(Y, unheardTab())).kind, "done");
+    await storageEventFromAnotherTab("vf-theme");
+    await storageEventFromAnotherTab(LEGACY_HISTORY_STORAGE_KEY, tabSession);
+    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"], "not a history event: nothing re-read");
+    await storageEventFromAnotherTab(LEGACY_HISTORY_STORAGE_KEY);
+    assert.deepEqual(shownHistory(page), ["Title a1"]);
   });
 
   it("a clear in another tab empties this page's list, which says so", async () => {
     storeHistory([entryFor(X), entryFor(Y)]);
     const page = await loadPage();
-    assert.deepEqual(clearHistory([], browserLocal), { ok: true });
-    await storageEventFromAnotherTab(HISTORY_STORAGE_KEY);
+    assert.equal((await clearHistory([], anotherTab())).kind, "done");
+    await flush();
     assert.deepEqual(shownHistory(page), []);
     assert.ok(page.text().includes(HISTORY_EMPTY));
     assert.equal(buttonByText(page, "Clear history"), null, "nothing left to clear");
@@ -1012,70 +1293,88 @@ describe("other tabs", () => {
   it("a stale tab removing from its old copy can never bring back what another tab removed", async () => {
     storeHistory([entryFor(X), entryFor(Y), entryFor(Z)]);
     const stale = await loadPage();
-    // Another tab removes X; this tab misses the event and still shows X.
-    assert.deepEqual(removeHistoryItem(X, browserLocal), { ok: true });
-    assert.deepEqual(shownHistory(stale), ["Title a1", "Title b2", "Title c3"]);
+    assert.equal((await removeHistoryItem(X, unheardTab())).kind, "done");
+    await flush();
+    assert.deepEqual(shownHistory(stale), ["Title a1", "Title b2", "Title c3"], "this tab missed it");
     await click(stale, removeButton(stale, "Title c3"));
-    assert.deepEqual(storedIds(), [Y], "storage was re-read; X stays removed");
+    assert.deepEqual(storedIds(), [Y], "the change read the stored record, not this tab's copy: X stays removed");
     assert.deepEqual(shownHistory(stale), ["Title b2"]);
   });
 
   it("a new job ending in another tab after a clear appears here", async () => {
     storeHistory([entryFor(X)]);
     const page = await loadPage();
-    clearHistory([X], browserLocal);
-    await storageEventFromAnotherTab(HISTORY_STORAGE_KEY);
-    assert.equal(recordFinishedJob(jobFor(Z, "ready"), null, 2, browserLocal), "recorded");
-    await storageEventFromAnotherTab(HISTORY_STORAGE_KEY);
+    assert.equal((await clearHistory([X], anotherTab())).kind, "done");
+    assert.equal((await recordFinishedJob(jobFor(Z, "ready"), null, 2, anotherTab())).kind, "recorded");
+    await flush();
     assert.deepEqual(shownHistory(page), ["Title c3"]);
+  });
+
+  it("an older version's tab: what it records is imported; a removed job it writes back is dropped and deleted", async () => {
+    storeHistory([entryFor(X), entryFor(Y)]);
+    const page = await loadPage();
+    browserLocal.setItem(LEGACY_HISTORY_STORAGE_KEY, JSON.stringify([entryFor(Z), entryFor(X), entryFor(Y)]));
+    await storageEventFromAnotherTab(LEGACY_HISTORY_STORAGE_KEY);
+    assert.deepEqual(new Set(shownHistory(page)), new Set(["Title a1", "Title b2", "Title c3"]));
+    assert.equal(browserLocal.getItem(LEGACY_HISTORY_STORAGE_KEY), null, "imported, then deleted");
+
+    await click(page, removeButton(page, "Title a1"));
+    // The older tab still has X in its own copy and writes it back.
+    browserLocal.setItem(LEGACY_HISTORY_STORAGE_KEY, JSON.stringify([entryFor(X), entryFor(Z), entryFor(Y)]));
+    await storageEventFromAnotherTab(LEGACY_HISTORY_STORAGE_KEY);
+    assert.ok(!shownHistory(page).includes("Title a1"), "never shown again");
+    assert.ok(!storedIds().includes(X));
+    assertDetailsGone(X, "Title a1");
   });
 });
 
-describe("storage that fails or cannot be read", () => {
-  it("a removal that cannot be stored keeps the entry, says so, and changes nothing", async () => {
-    storeHistory([entryFor(X), entryFor(Y)]);
-    const page = await loadPage();
-    browserLocal.failSet.add(HISTORY_REMOVED_STORAGE_KEY);
-    const errors = await toastErrors(() => click(page, removeButton(page, "Title a1")));
-    assert.deepEqual(errors, [HISTORY_REMOVE_FAILED]);
-    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"]);
-    assert.deepEqual(storedIds(), [X, Y]);
-    assert.ok(!page.text().includes(historyRemovedStatus("Title a1")), "no success is announced");
-  });
-
+describe("storage that is missing, fails or cannot be read", () => {
   it("with site data blocked the page still works and shows no history", async () => {
     localBlocked = true;
+    idb.hooks.open = () => new DOMException("The operation is insecure.", "SecurityError");
     rememberJob(X);
     answers(X, "ready");
     const page = await loadPage();
     await waitFor(() => page.text().includes("Your video is ready"), "the restored job");
+    await flush();
     assert.deepEqual(shownHistory(page), []);
   });
 
-  it("a list already shown is kept when storage later cannot be read", async () => {
-    storeHistory([entryFor(X), entryFor(Y)]);
+  it("without IndexedDB: no history is shown or recorded, and an older version's copy is left as it is", async () => {
+    Object.defineProperty(globalThis, "indexedDB", { value: undefined, configurable: true, writable: true });
+    storeLegacy([entryFor(X)]);
+    const legacy = browserLocal.getItem(LEGACY_HISTORY_STORAGE_KEY);
+    rememberJob(Z);
+    answers(Z, "ready");
     const page = await loadPage();
-    // The store now refuses reads (the window still hands it out): the
-    // event IS a history event, the page tries to re-read — and keeps its list.
-    browserLocal.failGet = true;
-    const attempts = browserLocal.readAttempts;
-    await storageEventFromAnotherTab(HISTORY_STORAGE_KEY);
-    assert.ok(browserLocal.readAttempts > attempts, "the page did try to re-read");
-    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"], "not blanked by a failed read");
-    // Blocked entirely (the window refuses to hand the store out): the same.
-    browserLocal.failGet = false;
-    localBlocked = true;
-    await storageEventFromAnotherTab(HISTORY_STORAGE_KEY);
-    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"]);
+    await waitFor(() => page.text().includes("Your video is ready"), "the restored job");
+    await flush();
+    assert.deepEqual(shownHistory(page), []);
+    assert.equal(browserLocal.getItem(LEGACY_HISTORY_STORAGE_KEY), legacy);
+    assert.deepEqual(browserLocal.writes, []);
   });
 
-  it("a malformed history and malformed id lists never break the page", async () => {
-    browserLocal.setItem(HISTORY_STORAGE_KEY, JSON.stringify([null, { jobId: X, status: "ready", title: { x: 1 } }, 5]));
-    browserLocal.setItem(HISTORY_REMOVED_STORAGE_KEY, "{");
-    browserLocal.setItem(HISTORY_EVICTED_STORAGE_KEY, JSON.stringify({ v: 1, keys: [3, "zz"] }));
-    browserLocal.writes.length = 0;
+  it("a list already shown is kept when the store later cannot be opened", async () => {
+    storeHistory([entryFor(X), entryFor(Y)]);
     const page = await loadPage();
-    assert.deepEqual(shownHistory(page), ["Video"]);
+    idb.hooks.open = () => new DOMException("Internal error opening backing store", "UnknownError");
+    idb.closeAllConnections();
+    const opensBefore = idb.log.filter((line) => line === "open this tab").length;
+    await visibility("visible");
+    assert.ok(idb.log.filter((line) => line === "open this tab").length > opensBefore, "the page did try to read again");
+    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"], "not blanked by a failed read");
+  });
+
+  it("malformed stored data never breaks the page", async () => {
+    idb.seed(HISTORY_DB_NAME, HISTORY_STORE_NAME, HISTORY_RECORD_KEY, {
+      format: 1,
+      items: ["junk", { jobId: Y, status: "ready", title: "Title b2" }],
+      retired: "nope",
+      retiredSince: {},
+    });
+    storeLegacy([null, { jobId: X, status: "ready", title: { x: 1 } }, 5]);
+    const page = await loadPage();
+    assert.deepEqual(shownHistory(page), ["Title b2", "Video"]);
   });
 });
 
@@ -1090,7 +1389,7 @@ describe("recent links", () => {
     // The restored job's ready outcome was recorded on load (first observation).
     await waitFor(() => shownHistory(page).length === 2, "the restored job's outcome");
     const historyBefore = shownHistory(page);
-    const storedBefore = browserLocal.getItem(HISTORY_STORAGE_KEY);
+    const storedBefore = recordJson();
     const clear = buttonByText(page, "Clear recent links");
     assert.ok(clear, "offered while there are recent links");
     browserLocal.writes.length = 0;
@@ -1099,8 +1398,8 @@ describe("recent links", () => {
     assert.equal(tabSession.getItem(RECENT_URLS_STORAGE_KEY), null);
     assert.deepEqual(tabSession.writes, [`remove ${RECENT_URLS_STORAGE_KEY}`], "one key removed, nothing else");
     assert.equal(tabSession.getItem(ACTIVE_JOB_STORAGE_KEY), JSON.stringify({ v: 1, jobId: Y }));
-    assert.deepEqual(browserLocal.writes, [], "the download history is untouched");
-    assert.equal(browserLocal.getItem(HISTORY_STORAGE_KEY), storedBefore);
+    assert.deepEqual(browserLocal.writes, [], "nothing written to localStorage");
+    assert.equal(recordJson(), storedBefore, "the download history is untouched");
     assert.deepEqual(shownHistory(page), historyBefore);
     assert.equal(buttonByText(page, "Clear recent links"), null, "nothing left to clear");
     assert.ok(page.text().includes("Recent links cleared."), "announced");

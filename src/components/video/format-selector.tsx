@@ -10,6 +10,7 @@ import {
   isAdvancedAvailable,
   presentSourceQuality,
   qualityOptions,
+  showsSimpleOptions,
 } from "@/lib/source-quality-ui";
 import type { VideoMetadata } from "@/types/media";
 
@@ -45,7 +46,7 @@ export function FormatSelector({
   // No raw format list means Advanced has nothing to show, whatever the switch
   // last said.
   const advancedAvailable = isAdvancedAvailable(video);
-  const showSimple = simpleMode || !advancedAvailable;
+  const showSimple = showsSimpleOptions(video, simpleMode);
 
   return (
     <div className="space-y-5">
@@ -90,9 +91,16 @@ export function FormatSelector({
           <div className="space-y-2">
             <Label>Format</Label>
             <div className="flex h-11 items-center rounded-lg border border-input bg-card px-3 text-sm">
-              {container.toUpperCase()}
-              {codec ? ` · ${codec}` : ""}
-              {audio ? ` / ${audio}` : ""}
+              {selectedPreset || selectedFormat ? (
+                <>
+                  {container.toUpperCase()}
+                  {codec ? ` · ${codec}` : ""}
+                  {audio ? ` / ${audio}` : ""}
+                </>
+              ) : (
+                // Nothing on this list is selected (see shownSelectionId): claim no container.
+                <span className="text-muted-foreground">Choose a quality</span>
+              )}
             </div>
           </div>
         </div>

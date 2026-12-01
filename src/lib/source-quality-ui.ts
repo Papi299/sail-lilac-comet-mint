@@ -119,6 +119,19 @@ export function isAdvancedAvailable(video: Pick<VideoMetadata, "formats">): bool
   return video.formats.length > 0;
 }
 
+/** Whether the Simple list is the one on screen: chosen, or the only one there is. */
+export function showsSimpleOptions(video: Pick<VideoMetadata, "formats">, simpleMode: boolean): boolean {
+  return simpleMode || !isAdvancedAvailable(video);
+}
+
+/** The options on screen for `simpleMode` (see `shownSelectionId` in download-options). */
+export function shownOptions(
+  video: Analyzed & Pick<VideoMetadata, "formats">,
+  simpleMode: boolean,
+): QualityOption[] {
+  return showsSimpleOptions(video, simpleMode) ? qualityOptions(video) : advancedOptions(video);
+}
+
 /**
  * The label shown for a preset. Only `preset:best` changes, and only when P1
  * metadata exists; its rung comes from the executable preset itself, never from

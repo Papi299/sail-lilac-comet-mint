@@ -7,7 +7,15 @@ import { createElement, Fragment, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import { getJobStatus, startDownload, type HistoryItem, type PolledJob } from "@/lib/client-api";
-import { loadHistory, recordFinishedJob } from "@/lib/download-history";
+import {
+  HISTORY_DB_NAME,
+  HISTORY_RECORD_KEY,
+  HISTORY_STORE_NAME,
+  parseStoredHistory,
+  recordFinishedJob,
+  type HistoryEnvironment,
+} from "@/lib/download-history";
+import { FakeIndexedDB } from "@/lib/download-history.fixtures";
 import {
   downloaderReducer,
   finishedJobForHistory,
@@ -62,32 +70,9 @@ const {
  * session through the same `startStatusPollSession` the route's effect uses —
  * restarting it only when `statusPollTarget`'s job or session changes, as the
  * effect's dependencies do — records history from `finishedJobForHistory`
- * through the route's own `recordFinishedJob` (into this page's storage), and
+ * through the route's own `recordFinishedJob` (into this browser's history store), and
  * renders the job region with the route's own conditions and components.
  */
-
-/** This page's localStorage (the download history lives there). */
-class LocalStorageDouble implements Storage {
-  private readonly map = new Map<string, string>();
-  get length() {
-    return this.map.size;
-  }
-  clear() {
-    this.map.clear();
-  }
-  getItem(key: string) {
-    return this.map.get(key) ?? null;
-  }
-  key(index: number) {
-    return [...this.map.keys()][index] ?? null;
-  }
-  removeItem(key: string) {
-    this.map.delete(key);
-  }
-  setItem(key: string, value: string) {
-    this.map.set(key, value);
-  }
-}
 
 type WireStep = { latencyMs?: number } & (
   | { status: number; body: unknown }
@@ -169,7 +154,14 @@ class Wire {
 
 class Page {
   state: DownloaderState = initialDownloaderState;
-  private readonly local = new LocalStorageDouble();
+  /** This browser's history store (download-history, IndexedDB). */
+  private readonly historyDb = new FakeIndexedDB();
+  private readonly historyEnv: HistoryEnvironment = {
+    indexedDB: this.historyDb.tab("page"),
+    localStorage: null,
+    BroadcastChannel: null,
+    now: () => 0,
+  };
   pollersStarted = 0;
   private poller: JobStatusPoller | null = null;
   private pollKey: { jobId: string; session: StatusPollSession } | null = null;
@@ -207,14 +199,16 @@ class Page {
     }
     const finished = finishedJobForHistory(this.state);
     if (finished && finished !== this.lastFinished) {
-      recordFinishedJob(finished, { title: "Analyzed title", thumbnail: null }, this.clock.now(), this.local);
+      void recordFinishedJob(finished, { title: "Analyzed title", thumbnail: null }, this.clock.now(), this.historyEnv);
     }
     this.lastFinished = finished;
   }
 
-  /** The history this page shows: what the route reads back after recording. */
-  get history(): HistoryItem[] {
-    return loadHistory(this.local);
+  /** The history as stored once every recording has committed. */
+  async history(): Promise<HistoryItem[]> {
+    await this.historyDb.settle();
+    const record = this.historyDb.committed(HISTORY_DB_NAME, HISTORY_STORE_NAME, HISTORY_RECORD_KEY);
+    return parseStoredHistory(record)?.items ?? [];
   }
 
   /** The route's handleDownload, through the real client. */
@@ -319,7 +313,7 @@ describe("a status outage in the middle of a download recovers to ready", () => 
     assertReconnecting(page.render());
     await clock.advance(1_500);
     assertReconnecting(page.render());
-    assert.equal(page.history.length, 0);
+    assert.equal((await page.history()).length, 0);
 
     // 200 processing (after 3 s): the indicator clears.
     await clock.advance(3_000);
@@ -337,10 +331,10 @@ describe("a status outage in the middle of a download recovers to ready", () => 
     assert.equal(html.includes(RECONNECTING_TITLE), false, "no stale reconnect notice");
     assert.equal(html.includes(DEFAULT_ERROR_HEADING), false);
 
-    assert.equal(page.history.length, 1);
-    assert.equal(page.history[0].status, "ready");
-    assert.equal(page.history[0].jobId, JOB_ID);
-    assert.equal(page.history[0].title, "Regression clip");
+    assert.equal((await page.history()).length, 1);
+    assert.equal((await page.history())[0].status, "ready");
+    assert.equal((await page.history())[0].jobId, JOB_ID);
+    assert.equal((await page.history())[0].title, "Regression clip");
     assert.equal(wire.createCalls, 1, "the media job was submitted exactly once");
     assert.deepEqual(new Set(wire.statusCalls), new Set([JOB_ID]));
     assert.equal(wire.statusCalls.length, 6);
@@ -400,7 +394,7 @@ describe("a definitive answer stops polling", () => {
     await clock.advance(600_000);
     assert.equal(wire.statusCalls.length, 2, "no retry after NOT_FOUND");
     assert.equal(wire.unscripted, 0);
-    assert.equal(page.history.length, 0, "not recorded as a failed job");
+    assert.equal((await page.history()).length, 0, "not recorded as a failed job");
     assert.equal(wire.createCalls, 1);
   });
 
@@ -416,7 +410,7 @@ describe("a definitive answer stops polling", () => {
       assert.ok(decode(page.render()).includes(ERROR_MESSAGES[code]));
       assert.equal(wire.statusCalls.length, 1);
       assert.equal(wire.unscripted, 0);
-      assert.equal(page.history.length, 0);
+      assert.equal((await page.history()).length, 0);
     });
   }
 
@@ -441,7 +435,7 @@ describe("a definitive answer stops polling", () => {
     assert.equal(html.includes(DEFAULT_ERROR_HEADING), false);
     assert.equal(html.includes(RECONNECTING_TITLE), false);
     assert.deepEqual(
-      page.history.map((h) => h.status),
+      (await page.history()).map((h) => h.status),
       ["failed"],
     );
   });
@@ -463,7 +457,7 @@ describe("an outage longer than the budget keeps the job and offers Retry status
     assert.ok(html.includes(">Start over<"));
     assert.ok(html.includes("37%"), "last known progress is still shown");
     assert.equal(html.includes(DEFAULT_ERROR_HEADING), false, "no fake Worker failure");
-    assert.equal(page.history.length, 0, "nothing recorded as failed");
+    assert.equal((await page.history()).length, 0, "nothing recorded as failed");
 
     const callsAtExhaustion = wire.statusCalls.length;
     await clock.advance(600_000);
@@ -484,7 +478,7 @@ describe("an outage longer than the budget keeps the job and offers Retry status
     assert.ok(done.includes(`href="/api/download/${JOB_ID}/file"`));
     assert.equal(done.includes(RETRY_EXHAUSTED_TITLE), false);
     assert.deepEqual(
-      page.history.map((h) => [h.jobId, h.status]),
+      (await page.history()).map((h) => [h.jobId, h.status]),
       [[JOB_ID, "ready"]],
     );
     assert.equal(wire.createCalls, 1, "recovery never resubmits the media job");
@@ -518,7 +512,7 @@ describe("stale responses cannot resurrect a job", () => {
     assert.equal(page.state.phase, "idle");
     assert.equal(page.state.job, null);
     assert.equal(page.render(), "");
-    assert.equal(page.history.length, 0);
+    assert.equal((await page.history()).length, 0);
     assert.equal(wire.statusCalls.length, 1);
   });
 
@@ -536,7 +530,7 @@ describe("stale responses cannot resurrect a job", () => {
     assert.equal(page.state.job?.jobId, OTHER_JOB_ID);
     assert.equal(page.state.phase, "processing");
     assert.equal(page.state.job?.progress, 10);
-    assert.equal(page.history.length, 0, "the old job's late ready was not recorded");
+    assert.equal((await page.history()).length, 0, "the old job's late ready was not recorded");
     assert.equal(wire.statusCalls[0], JOB_ID);
     assert.ok(wire.statusCalls.length > 2);
     assert.ok(wire.statusCalls.slice(1).every((id) => id === OTHER_JOB_ID), "only the new job is polled");

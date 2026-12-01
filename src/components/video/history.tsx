@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState, type MouseEvent } from "react";
 import { Trash2 } from "lucide-react";
 import {
   AlertDialog,
@@ -20,10 +20,16 @@ import {
   CLEAR_HISTORY_DESCRIPTION,
   CLEAR_HISTORY_LABEL,
   CLEAR_HISTORY_TITLE,
+  HISTORY_CLEAR_FAILED,
+  HISTORY_CLEARED_INCOMPLETE_STATUS,
   HISTORY_CLEARED_STATUS,
   HISTORY_EMPTY,
   HISTORY_HEADING,
+  HISTORY_RESIDUE_ACTION,
+  HISTORY_RESIDUE_DELETED_STATUS,
+  HISTORY_RESIDUE_NOTICE,
   historyItemDetails,
+  historyRemoveIncompleteStatus,
   historyRemoveLabels,
   historyRemovedStatus,
   nextFocusIndex,
@@ -33,8 +39,14 @@ import {
  * VIDEOFETCH-DOWNLOAD-HISTORY-CONTROLS-AND-SIZE-UX-001: the history kept in
  * this browser, with a Remove control per entry and "Clear history" (confirmed
  * in a dialog). Both act on this browser's list only — through the page, which
- * stores the change and passes back whether it was stored — and never on a
- * file, a running download, the tab's reattachment record or the server.
+ * stores the change and reports what happened — and never on a file, a running
+ * download, the tab's reattachment record or the server.
+ *
+ * Every change is reported only once it is known (001B): "done" (the list and
+ * the stored details are gone), "incomplete" (gone from the list for good, but
+ * an older version's copy of some details is left — the section then offers
+ * "Delete leftover details") or "failed" (nothing changed: the entry stays; the
+ * clear dialog stays open with the reason, to try again or cancel).
  *
  * A page that loads with no history shows no section, as before. Once the
  * list has had entries on this page, emptying it — here or in another tab —
@@ -44,26 +56,46 @@ import {
 
 const ANNOUNCEMENT_MS = 5_000;
 
+export type HistoryChangeKind = "done" | "incomplete" | "failed";
+
 type Announcement = { text: string; id: number };
+
+/** Where keyboard focus goes once the change it waits for is shown. */
+type FocusIntent =
+  | { kind: "row"; jobId: string; index: number; from: HTMLElement }
+  | { kind: "list"; from: HTMLElement | null };
 
 type Props = {
   items: HistoryItem[];
-  /** Removes one entry; true when the removal was stored. */
-  onRemove: (jobId: string) => boolean;
-  /** Clears every entry; true when the clear was stored. */
-  onClear: () => boolean;
+  /** Details of entries that left the list are still stored where an older version keeps its history. */
+  residue: boolean;
+  onRemove: (jobId: string) => Promise<HistoryChangeKind>;
+  onClear: () => Promise<HistoryChangeKind>;
+  onDeleteResidue: () => Promise<HistoryChangeKind>;
 };
 
-export function DownloadHistory({ items, onRemove, onClear }: Props) {
+/** Focus may move only if the person has not moved it themselves since. */
+function focusIsFree(from: HTMLElement | null): boolean {
+  if (typeof document === "undefined") return false;
+  const active = document.activeElement;
+  return active === null || active === document.body || active === from;
+}
+
+export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteResidue }: Props) {
   const headingId = useId();
   const [hadEntries, setHadEntries] = useState(items.length > 0);
   const [announcement, setAnnouncement] = useState<Announcement | null>(null);
   const announcements = useRef(0);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const confirmOpenRef = useRef(false);
+  const [clearError, setClearError] = useState<string | null>(null);
   const removeButtons = useRef<(HTMLButtonElement | null)[]>([]);
   const emptyLine = useRef<HTMLParagraphElement>(null);
-  /** The removed row's index while focus should follow a keyboard removal. */
-  const focusAfterRemoval = useRef<number | null>(null);
+  const focusIntent = useRef<FocusIntent | null>(null);
+  /** Changes already asked for and not yet answered: a second press waits for the first. */
+  const pendingRemovals = useRef(new Set<string>());
+  const clearPending = useRef(false);
+  const residuePending = useRef(false);
 
   // Derived from the props of this and earlier renders (React's documented
   // pattern for remembering a previous value without an effect).
@@ -82,36 +114,92 @@ export function DownloadHistory({ items, onRemove, onClear }: Props) {
     return () => clearTimeout(timer);
   }, [announcement]);
 
+  // Keyboard focus follows a change only once the list shows it, and only if
+  // focus is where the change left it (on the control, or lost with it).
   useEffect(() => {
-    const removedIndex = focusAfterRemoval.current;
-    if (removedIndex === null) return;
-    focusAfterRemoval.current = null;
-    const next = nextFocusIndex(removedIndex, items.length);
+    const intent = focusIntent.current;
+    if (intent === null) return;
+    if (intent.kind === "row" && items.some((item) => item.jobId === intent.jobId)) return;
+    focusIntent.current = null;
+    if (!focusIsFree(intent.from)) return;
+    const next = intent.kind === "row" ? nextFocusIndex(intent.index, items.length) : items.length > 0 ? 0 : null;
     if (next === null) emptyLine.current?.focus();
     else removeButtons.current[next]?.focus();
-  }, [items]);
+  }, [items, residue]);
 
-  if (items.length === 0 && !hadEntries) return null;
+  if (items.length === 0 && !hadEntries && !residue) return null;
 
   const labels = historyRemoveLabels(items);
 
-  function remove(button: HTMLButtonElement, index: number, item: HistoryItem, fromKeyboard: boolean) {
+  async function remove(button: HTMLButtonElement, index: number, item: HistoryItem, fromKeyboard: boolean) {
+    if (pendingRemovals.current.has(item.jobId)) return;
+    pendingRemovals.current.add(item.jobId);
     // Focus follows a removal made from the keyboard only: it lands on the
     // Remove control of the entry that took this one's place. After a pointer
     // removal it is not moved, so a later Space (to scroll) can never remove
     // another entry.
     const hadFocus = fromKeyboard && typeof document !== "undefined" && document.activeElement === button;
-    if (!onRemove(item.jobId)) return;
-    announce(historyRemovedStatus(item.title));
-    focusAfterRemoval.current = hadFocus ? index : null;
+    if (hadFocus) focusIntent.current = { kind: "row", jobId: item.jobId, index, from: button };
+    try {
+      const kind = await onRemove(item.jobId);
+      if (kind === "failed") {
+        if (focusIntent.current?.kind === "row" && focusIntent.current.jobId === item.jobId) focusIntent.current = null;
+        return;
+      }
+      announce(kind === "done" ? historyRemovedStatus(item.title) : historyRemoveIncompleteStatus(item.title));
+    } finally {
+      pendingRemovals.current.delete(item.jobId);
+    }
   }
 
-  function confirmClear() {
-    if (onClear()) announce(HISTORY_CLEARED_STATUS);
+  function setDialogOpen(open: boolean) {
+    confirmOpenRef.current = open;
+    if (open) setClearError(null);
+    setConfirmOpen(open);
+  }
+
+  async function confirmClear(event: MouseEvent<HTMLButtonElement>) {
+    // The dialog stays open until the outcome is known: a failure is said
+    // there, where "Clear history" can be pressed again.
+    event.preventDefault();
+    if (clearPending.current) return;
+    clearPending.current = true;
+    setClearError(null);
+    try {
+      const kind = await onClear();
+      if (kind === "failed") {
+        setClearError(HISTORY_CLEAR_FAILED);
+        return;
+      }
+      announce(kind === "done" ? HISTORY_CLEARED_STATUS : HISTORY_CLEARED_INCOMPLETE_STATUS);
+      if (confirmOpenRef.current) setDialogOpen(false);
+      else {
+        // Cancelled while it ran: focus went back to "Clear history", which
+        // the emptied list no longer has.
+        const active = typeof document === "undefined" ? null : (document.activeElement as HTMLElement | null);
+        focusIntent.current = { kind: "list", from: active };
+      }
+    } finally {
+      clearPending.current = false;
+    }
+  }
+
+  async function deleteResidue(button: HTMLButtonElement) {
+    if (residuePending.current) return;
+    residuePending.current = true;
+    const hadFocus = typeof document !== "undefined" && document.activeElement === button;
+    try {
+      const kind = await onDeleteResidue();
+      if (kind !== "done") return; // the page says why; the notice stays
+      announce(HISTORY_RESIDUE_DELETED_STATUS);
+      if (hadFocus) focusIntent.current = { kind: "list", from: button };
+    } finally {
+      residuePending.current = false;
+    }
   }
 
   return (
-    <AlertDialog open={confirmOpen} onOpenChange={setConfirmOpen}>
+    <AlertDialog open={confirmOpen} onOpenChange={setDialogOpen}>
       <section aria-labelledby={headingId} className="space-y-4">
         <div className="flex min-h-8 items-center justify-between gap-3">
           <h2 id={headingId} className="text-sm font-medium text-muted-foreground">
@@ -125,6 +213,19 @@ export function DownloadHistory({ items, onRemove, onClear }: Props) {
             </AlertDialogTrigger>
           ) : null}
         </div>
+        {residue ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/50 p-3">
+            <p className="text-sm text-muted-foreground">{HISTORY_RESIDUE_NOTICE}</p>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={(event) => void deleteResidue(event.currentTarget)}
+            >
+              {HISTORY_RESIDUE_ACTION}
+            </Button>
+          </div>
+        ) : null}
         {items.length > 0 ? (
           <ul role="list" className="space-y-2">
             {items.map((item, index) => (
@@ -175,7 +276,7 @@ export function DownloadHistory({ items, onRemove, onClear }: Props) {
                     // entry that moved under the pointer. A click the keyboard
                     // made (Enter, Space) has detail 0.
                     if (event.detail > 1) return;
-                    remove(event.currentTarget, index, item, event.detail === 0);
+                    void remove(event.currentTarget, index, item, event.detail === 0);
                   }}
                 >
                   <Trash2 aria-hidden="true" className="size-4" />
@@ -206,10 +307,17 @@ export function DownloadHistory({ items, onRemove, onClear }: Props) {
         <AlertDialogHeader>
           <AlertDialogTitle>{CLEAR_HISTORY_TITLE}</AlertDialogTitle>
           <AlertDialogDescription>{CLEAR_HISTORY_DESCRIPTION}</AlertDialogDescription>
+          {clearError ? (
+            <p role="alert" className="text-sm font-medium text-foreground">
+              {clearError}
+            </p>
+          ) : null}
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>{CLEAR_HISTORY_CANCEL}</AlertDialogCancel>
-          <AlertDialogAction onClick={confirmClear}>{CLEAR_HISTORY_CONFIRM}</AlertDialogAction>
+          <AlertDialogAction onClick={(event) => void confirmClear(event)}>
+            {CLEAR_HISTORY_CONFIRM}
+          </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

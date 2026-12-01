@@ -15,7 +15,15 @@ import {
 } from "@/lib/active-job-storage";
 import { cancelDownload, getJobStatus, startDownload, type HistoryItem, type PolledJob } from "@/lib/client-api";
 import { createCancelController, type CancelController } from "@/lib/download-cancel";
-import { loadHistory, recordFinishedJob } from "@/lib/download-history";
+import {
+  HISTORY_DB_NAME,
+  HISTORY_RECORD_KEY,
+  HISTORY_STORE_NAME,
+  parseStoredHistory,
+  recordFinishedJob,
+  type HistoryEnvironment,
+} from "@/lib/download-history";
+import { FakeIndexedDB } from "@/lib/download-history.fixtures";
 import {
   RESTORE_UNAVAILABLE_NOTICE,
   downloaderReducer,
@@ -186,11 +194,14 @@ class TabStorage implements Storage {
   }
 }
 
-/** The browser's download history: its localStorage, shared by every page (and reload) of a test. */
+/** The browser's download history: its IndexedDB store, shared by every page (and reload) of a test. */
 class BrowserHistory {
-  readonly local = new TabStorage();
-  get items(): HistoryItem[] {
-    return loadHistory(this.local);
+  readonly db = new FakeIndexedDB();
+  readonly env: HistoryEnvironment = { indexedDB: this.db.tab("browser"), localStorage: null, BroadcastChannel: null, now: () => 0 };
+  /** The entries as stored once every recording has committed. */
+  async items(): Promise<HistoryItem[]> {
+    await this.db.settle();
+    return parseStoredHistory(this.db.committed(HISTORY_DB_NAME, HISTORY_STORE_NAME, HISTORY_RECORD_KEY))?.items ?? [];
   }
 }
 
@@ -263,7 +274,7 @@ class Page {
     }
     // The route's own recorder: once per job, never written back (download-history).
     const finished = finishedJobForHistory(this.state);
-    if (finished && finished !== this.lastFinished) recordFinishedJob(finished, null, this.clock.now(), this.history.local);
+    if (finished && finished !== this.lastFinished) void recordFinishedJob(finished, null, this.clock.now(), this.history.env);
     this.lastFinished = finished;
   }
 
@@ -446,7 +457,7 @@ describe("reload after the job ended: its outcome, from the Worker", () => {
       page.unmount();
     }
     assert.deepEqual(wire.statusCalls, [JOB_ID, JOB_ID], "one read per reload, then nothing");
-    assert.equal(history.items.length, 1);
+    assert.equal((await history.items()).length, 1);
     assert.equal(wire.createCalls, 0);
   });
 

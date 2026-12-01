@@ -7,7 +7,14 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import type { HistoryItem } from "@/lib/client-api";
-import { CLEAR_HISTORY_DESCRIPTION, CLEAR_HISTORY_TITLE, HISTORY_HEADING } from "@/lib/download-history-ui";
+import {
+  CLEAR_HISTORY_DESCRIPTION,
+  CLEAR_HISTORY_TITLE,
+  HISTORY_EMPTY,
+  HISTORY_HEADING,
+  HISTORY_RESIDUE_ACTION,
+  HISTORY_RESIDUE_NOTICE,
+} from "@/lib/download-history-ui";
 import { direct } from "@/lib/source-quality-ui.fixtures";
 import type { NormalizedFormat, QualityPreset, VideoMetadata } from "@/types/media";
 
@@ -37,6 +44,7 @@ const { FormatSelector } = await import("./format-selector.tsx");
 const { UrlInput, CLEAR_RECENT_LINKS_LABEL } = await import("./url-input.tsx");
 
 const noop = () => true;
+const done = async () => "done" as const;
 const text = (markup: string) =>
   markup
     .replace(/<[^>]+>/g, " ")
@@ -57,8 +65,10 @@ const item = (n: number, overrides: Partial<HistoryItem> = {}): HistoryItem => (
   ...overrides,
 });
 
-function history(items: HistoryItem[]): string {
-  return renderToStaticMarkup(createElement(DownloadHistory, { items, onRemove: noop, onClear: noop }));
+function history(items: HistoryItem[], residue = false): string {
+  return renderToStaticMarkup(
+    createElement(DownloadHistory, { items, residue, onRemove: done, onClear: done, onDeleteResidue: done }),
+  );
 }
 
 describe("the history section", () => {
@@ -105,6 +115,18 @@ describe("the history section", () => {
     assert.ok(!markup.includes(item(1).jobId));
     assert.ok(!markup.includes("<img src=x"));
     assert.match(markup, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  });
+
+  it("offers to delete details an older version left behind — even with no entries, it shows the section to say so", () => {
+    assert.equal(history([]), "", "nothing to show, nothing left over: no section");
+    const leftover = history([], true);
+    assert.match(text(leftover), new RegExp(HISTORY_HEADING));
+    assert.ok(text(leftover).includes(HISTORY_RESIDUE_NOTICE));
+    const action = leftover.match(/<button[^>]*>([^<]*)<\/button>/);
+    assert.equal(action?.[1], HISTORY_RESIDUE_ACTION, "a named control that deletes them");
+    assert.ok(text(leftover).includes(HISTORY_EMPTY), "and says the list itself is empty");
+    assert.ok(text(history([item(1)], true)).includes(HISTORY_RESIDUE_NOTICE));
+    assert.ok(!text(history([item(1)])).includes(HISTORY_RESIDUE_NOTICE));
   });
 
   it("keeps the confirmation closed (its copy renders only when opened) and has a polite status region", () => {
@@ -192,6 +214,25 @@ describe("the estimated size line", () => {
     assert.equal(estimate("f18", false).line, "Estimated size: unavailable");
     assert.equal(estimate("preset:best", false).line, "Estimated size: 46 MB");
     assert.equal(estimate("preset:mp3", false).line, "Estimated size: unavailable");
+  });
+});
+
+function selector(selectedId: string, simpleMode = true): string {
+  return renderToStaticMarkup(
+    createElement(FormatSelector, { video, simpleMode, onSimpleMode: noop, selectedId, onSelect: noop, onDownload: noop }),
+  );
+}
+
+describe("the format selector when nothing on its list is selected", () => {
+  it("claims no container and keeps Download disabled; a listed choice names its container and enables it", () => {
+    const none = selector("");
+    assert.ok(text(none).includes("Choose a quality"));
+    assert.doesNotMatch(text(none), /Format MP4/);
+    assert.match(none, /<button[^>]*disabled=""[^>]*>Download<\/button>/);
+    const chosen = selector("preset:audio");
+    assert.ok(!text(chosen).includes("Choose a quality"));
+    assert.match(text(chosen), /Format M4A \/ mp4a/);
+    assert.doesNotMatch(chosen, /<button[^>]*disabled=""[^>]*>Download<\/button>/);
   });
 });
 

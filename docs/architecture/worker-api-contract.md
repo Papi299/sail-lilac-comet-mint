@@ -1146,48 +1146,108 @@ short note and the entry removed. Unreachable: "Checking on your download" with
 the usual reconnect / Retry status. Starting over, a new analysis, a new job,
 locking, and a load without private access all clear the entry.
 
-### Browser download history and pre-download sizes (`VIDEOFETCH-DOWNLOAD-HISTORY-CONTROLS-AND-SIZE-UX-001`)
+### Browser download history and pre-download sizes (`VIDEOFETCH-DOWNLOAD-HISTORY-CONTROLS-AND-SIZE-UX-001`, revised by `-001B`)
 
 Browser-only: nothing here sends a request, and no Worker, control-plane,
 database or R2 state changes. "This browser" means this browser profile's
 storage for the site; private windows, other profiles and other browsers each
-have their own.
+have their own. Deleting history here never deletes a downloaded file, a
+running job, Worker job records, R2 objects, server logs, backups or the
+browser's own download list.
 
-**Download history.** `localStorage["videofetch:history"]` keeps at most eight
-entries, newest first, in the unchanged `HistoryItem` format. Each entry has a
-Remove control. "Clear history" asks first ("Clear download history?") and then
-removes every entry. Neither action touches a downloaded file, a running job,
-the tab's reattachment record, the ready link a page is showing, or anything
-VideoFetch keeps on its servers. Other open tabs follow through the `storage`
-event. A tab restored from the back/forward cache, or shown again, re-reads the
-list.
+**Where the history lives.** One IndexedDB record: database
+`videofetch-history` (version 1), object store `state`, key `history`:
 
-A job's outcome is written at most once. LD-4b keeps a tab's job id after the
-job ends, so a reload, a duplicated or restored tab, Retry status, or React's
-development double effects show the same ended job again, for as long as the
-Worker still answers for it (at most 55 minutes after it ended). Two id lists,
-each capped at 200 keys (oldest first out), keep such a job out of the history
-once its entry has gone:
+```text
+{ format: 1,
+  items:          HistoryItem[]   at most 8, newest first
+  retired:        string[]        fingerprints of jobs that left the list (this generation)
+  retiredEarlier: string[]        the previous generation
+  retiredSince:   number | null } when this generation began (browser clock)
+```
 
-- `videofetch:history-removed:v1` lists the jobs the person removed or cleared.
-  Only Remove and Clear write it. Every read hides these jobs, and the next
-  history write deletes any that a stale tab wrote back.
-- `videofetch:history-evicted:v1` lists the jobs the eight-entry limit pushed
-  out. Only recording writes it.
+Each entry has a Remove control. "Clear history" asks first ("Clear download
+history?"). Neither touches a downloaded file, a running job, the tab's
+reattachment record, the ready link a page is showing, or anything VideoFetch
+keeps on its servers.
 
-Both are `{"v":1,"keys":[…]}`. A key is an opaque 64-bit FNV-1a fingerprint of
-the job id (16 hex digits). It cannot be turned back into an id, a title or a
-URL, but it does match an id someone already holds. Nothing else about a
-removed job is kept: its entry, title and thumbnail are deleted from storage in
-the same operation (should that one write fail, they stay hidden and the next
-history write deletes them). A job that was still running when the history was
-cleared is recorded when it ends. No browser or Worker clock is compared.
+**One transaction per change.** Recording an ended job, Remove, Clear, and
+importing what an older build stored are each ONE readwrite transaction that
+reads the record and writes the next one. IndexedDB runs readwrite
+transactions on the same store one at a time across every tab of the origin;
+each reads what the previous ones committed, and each commits or aborts as a
+whole. So changes made in different tabs take effect one after another, in
+commit order; none is computed from an outdated copy; and an entry's details
+are deleted in the same write that records that its job may not return. A
+change is reported only after its transaction has committed (requested with
+`durability: "strict"`). localStorage was not used for this: its writes are
+atomic per key only, and in Firefox and WebKit a Web Lock around a
+localStorage read-modify-write still lost updates across tabs.
 
-localStorage has no cross-tab transactions. Every change re-reads storage
-first, so a tab's old copy of the list can never put a removed entry back. Two
-writes in different tabs within the browser's propagation delay (milliseconds)
-can still race, and the last write wins. Clear history keeps the capped id
-lists, which reveal roughly how many downloads this browser recorded.
+**Order of overlapping changes.** A removal is never undone by a change made
+in another tab running this version (older builds: below). A clear removes every entry stored when it commits, plus the entries
+the page showed; a job recorded after that commit stays. A job still running
+at the clear has no entry and is recorded when it ends.
+
+**What the page reports.**
+
+- *done*: committed, and no copy of the details is left in this browser's
+  history storage.
+- *incomplete*: committed (the entry has left the list and cannot be recorded
+  again), but an older build's copy of its details (below) could not be
+  deleted. The section then says "Details of some downloads removed from this
+  list are still stored in this browser." and offers "Delete leftover
+  details"; a reload keeps saying so until they are deleted.
+- *failed*: the transaction did not commit, so nothing changed. A Remove keeps
+  the entry (and a toast says so); the Clear dialog stays open with the reason.
+
+**Fingerprints.** 64-bit FNV-1a of the job id, as 16 hex digits: an equality
+check, not a cryptographic hash and not anonymisation. Someone who already
+holds a job id can test whether it is listed, and the lists' length shows how
+many entries have left. Unlike the id, a fingerprint cannot be used to ask the
+Worker about the job. A job whose fingerprint is kept is never recorded again.
+
+**How long fingerprints are kept.** A fingerprint matters only while a tab can
+still be told that its job ended: the Worker answers a finished job's status
+for at most `FILE_EXPIRATION_MINUTES` (at most 55 minutes) after it ended,
+then `EXPIRED` or `NOT_FOUND`, which is never recorded, and a job is retired
+only after it was recorded. Fingerprints are kept in two generations: a change
+made when the current generation is 24 hours old by this browser's clock
+makes it the earlier one and drops the one before. Each fingerprint is
+therefore kept for at least 24 hours of browser-clock time, then dropped. Each
+generation holds at most 5,000 (oldest out first), so storage stays bounded.
+Only the browser's clock is read, and only against itself. A fingerprint can be
+dropped while it may still matter only if more than 5,000 entries leave this
+browser's list within about an hour, or the browser's clock jumps forward by
+24 hours or more twice within that hour. For scale: the control plane accepts
+at most `max(8, floor(RATE_LIMIT / 2))` new jobs a minute (10 at the default)
+per instance; that limit is process-local, so it scales with the number of
+instances.
+
+**Older builds.** Builds before this one keep the history in
+`localStorage["videofetch:history"]` (`HistoryItem[]`). A change or refresh
+that finds that key imports its entries (except jobs already listed or
+retired) and, once committed, deletes the key if it still holds what was
+imported; if an older tab wrote it meanwhile, it is imported again (at most
+three rounds). An older build cannot honour removals: an older tab can write a
+removed job back into its key, and the next refresh or change in a current tab
+drops it and deletes it again. After the import an older build sees an empty
+history (for example after a rollback), and what it records is imported later.
+The `videofetch:history-removed:v1` and `-evicted:v1` keys of this change's
+first, never-released revision are not read.
+
+**Other tabs.** After a committed change a tab posts `"changed"` (no contents)
+on `BroadcastChannel("videofetch:history")`, and the other tabs re-read. A
+`storage` event for the older key (or a `clear()`) also prompts a re-read, as
+do a `pageshow` from the back/forward cache and the tab being shown again.
+Events never decide what is stored; the transaction does.
+
+**When IndexedDB is unavailable.** If IndexedDB is missing, refuses to open,
+or holds a record of an unknown format (a newer build), the history is
+unavailable: nothing is shown or recorded, Remove and Clear report failure, and
+nothing falls back to localStorage. An older build's copy is left as it is. If
+localStorage itself is unavailable, an older build's copy cannot be read or
+checked by the page.
 
 **Recent links.** `sessionStorage["videofetch:recent-urls"]` holds this tab's
 recently entered links (at most five). "Clear recent links", under the field,
@@ -1200,3 +1260,12 @@ alike). Otherwise it shows "Estimated size: unavailable", never a dash or
 0 B. No size is computed, requested or derived in the browser. The value is
 the size the analysis reported (the `fileSize` rules above), not a promise of
 the delivered file's size.
+
+**Simple and Advanced selection.** Simple mode lists the presets; Advanced
+lists the Best and MP3 presets and the raw formats. Both share one choice. A
+choice that the list on screen does not offer (Simple's "Audio only" after
+switching to Advanced, or an Advanced format after switching back) is shown as
+nothing selected: the list's placeholder, "Estimated size: unavailable" and
+Download disabled. It is never sent hidden, and never replaced by another
+option; switching back shows it again. What the selector shows is what the
+request sends.
