@@ -43,11 +43,11 @@ import {
  * download, the tab's reattachment record or the server.
  *
  * Every change is reported only once it is known (001B): "done" (the list and
- * the stored details are gone), "incomplete" (gone from the list for good, but
- * an older version's copy of some details is left, or could not be checked —
- * the section then offers "Delete leftover details") or "failed" (nothing
- * changed: the entry stays; the clear dialog stays open with the reason, to try
- * again or cancel).
+ * the stored details are gone), "incomplete" (gone from the list, and not
+ * recorded again while its fingerprint is kept, but an older version's copy of
+ * some details is left, or could not be checked — the section then offers
+ * "Delete leftover details") or "failed" (nothing changed: the entry stays; the
+ * clear dialog stays open with the reason, to try again or cancel).
  *
  * A page that loads with no history shows no section, as before. Once the
  * section has been shown on this page (entries, or details left over), emptying

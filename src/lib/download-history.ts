@@ -131,8 +131,9 @@ export const RETIRED_GENERATION_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Fingerprints kept per generation (at most twice this are stored, about
- * 200 KB). The control plane accepts at most 10 new jobs a minute per instance
- * (600 an hour), and every entry that leaves the list is a job this browser
+ * 200 KB). The control plane accepts max(8, floor(RATE_LIMIT / 2)) new jobs a
+ * minute per instance — 10 (600 an hour) at the default, with no upper bound on
+ * RATE_LIMIT — and every entry that leaves the list is a job this browser
  * recorded; see the design record for the bound and its conditions.
  */
 export const RETIRED_GENERATION_LIMIT = 5_000;
@@ -832,13 +833,19 @@ export async function recordFinishedJob(
 }
 
 export type HistoryChangeOutcome =
-  /** Committed, and the details are stored nowhere any more. */
+  /**
+   * Committed, and no copy of the details is left in any storage this site can
+   * read — this browser's only: Worker job records, R2 objects, downloaded
+   * files and the browser's own download list are never touched. For Remove:
+   * that job's details (the notice can stay for other jobs'); for Clear and
+   * "Delete leftover details": those of every job that has left the list.
+   */
   | { kind: "done"; view: HistoryView & { residue: boolean } }
   /**
-   * Committed — the list no longer has it and it cannot be recorded again —
-   * but an older build's copy of details could not be deleted, or could not be
-   * read afterwards to check (the view's `residue` is then true: the notice and
-   * its retry stay offered).
+   * Committed — the list no longer has it, and it is not recorded again while
+   * its fingerprint is kept — but an older build's copy of details could not
+   * be deleted, or could not be read afterwards to check (the view's `residue`
+   * is then true: the notice and its retry stay offered).
    */
   | { kind: "incomplete"; view: HistoryView & { residue: boolean } }
   /** Nothing changed. */

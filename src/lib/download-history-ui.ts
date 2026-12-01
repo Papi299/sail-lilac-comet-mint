@@ -71,7 +71,7 @@ export function historyRemovedStatus(title: string): string {
   return `Removed “${title}” from history.`;
 }
 
-/** The entry left the list (and cannot return), but an older version's copy of its details could not be deleted or checked. */
+/** The entry left the list (not recorded again while its fingerprint is kept), but an older version's copy of its details could not be deleted or checked. */
 export function historyRemoveIncompleteStatus(title: string): string {
   return `Removed “${title}” from the list, but some of its details may still be stored in this browser.`;
 }

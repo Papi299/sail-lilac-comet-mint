@@ -1185,17 +1185,21 @@ atomic per key only, and in Firefox and WebKit a Web Lock around a
 localStorage read-modify-write still lost updates across tabs.
 
 **Order of overlapping changes.** A removal is never undone by a change made
-in another tab running this version (older builds: below). A clear removes every entry stored when it commits, plus the entries
+in another tab running this version while the removed job's fingerprint is kept
+(see "How long fingerprints are kept"; older builds: below). A clear removes every entry stored when it commits, plus the entries
 the page showed; a job recorded after that commit stays. A job still running
 at the clear has no entry and is recorded when it ends.
 
 **What the page reports.**
 
 - *done*: committed, and no copy of the details is left in any storage this
-  site can read (where localStorage does not exist at all, no page of the site
-  can read, write or check an older copy).
-- *incomplete*: committed (the entry has left the list and cannot be recorded
-  again), but an older build's copy of its details (below) could not be
+  site can read — for Remove, that job's (the notice can stay for other jobs');
+  for Clear and "Delete leftover details", those of every job that has left the
+  list (where localStorage does not exist at all, no page of the site can read,
+  write or check an older copy).
+- *incomplete*: committed (the entry has left the list and is not recorded
+  again while its fingerprint is kept), but an older build's copy of its
+  details (below) could not be
   deleted, or could not be read right after the commit to check. The section
   then says "Details of some downloads removed from this list may still be
   stored in this browser." and offers "Delete leftover details"; a reload keeps
@@ -1247,8 +1251,9 @@ that finds that key imports its entries (except jobs already listed or
 retired) and leaves the key alone, so an older tab keeps its own list. Once the
 key holds details of a job that has left the list (removed, cleared or pushed
 out), the change that committed it deletes the key, if it still holds what that
-change read; if an older tab wrote it meanwhile, it is imported again first (at
-most three rounds). That deletion is a compare-and-remove in localStorage, which
+change read; if an older tab wrote it meanwhile, it is imported and compared
+again, at most twice more (three transactions in all), and a key still changing
+after that is left, the outcome following the last read of it. That deletion is a compare-and-remove in localStorage, which
 has no cross-tab transactions: an older tab's write within the browser's
 cross-tab propagation delay of it can be lost (that tab's newest entry; nothing
 removed comes back). An older build cannot honour removals: an older tab can
@@ -1266,8 +1271,10 @@ Events never decide what is stored; the transaction does.
 
 **When IndexedDB is unavailable.** If IndexedDB is missing, refuses to open,
 or holds a record of an unknown format (a newer build), the history is
-unavailable: nothing is shown or recorded, Remove and Clear report failure, and
-nothing falls back to localStorage. An older build's copy is left as it is.
+unavailable: a page loaded in that state shows none, a list already shown
+stays as it is, nothing is recorded, Remove, Clear and "Delete leftover
+details" report failure, and nothing falls back to localStorage. An older
+build's copy is left as it is.
 While localStorage refuses reads, the list is still shown and ended jobs are
 still recorded (nothing is imported and no fingerprint rotates away), but
 whether an older copy holds details of removed jobs cannot be told: a page
@@ -1294,4 +1301,7 @@ switching to Advanced, or an Advanced format after switching back) is shown as
 nothing selected: the list's placeholder, "Estimated size: unavailable" and
 Download disabled. It is never sent hidden, and never replaced by another
 option; switching back shows it again. What the selector shows is what the
-request sends.
+request sends. One exception keeps the earlier behaviour: when the list on
+screen has no options at all (an analysis with formats but no presets, such as
+a direct media file, in Simple mode), the choice is kept as before — the first
+format, shown in the Format box and the estimate, and sent.
