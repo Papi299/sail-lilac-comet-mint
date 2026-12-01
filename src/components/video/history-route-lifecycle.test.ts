@@ -418,27 +418,23 @@ Object.assign(globalThis, { window: fakeWindow, document: fakeDocument, IS_REACT
 
 // Focus, modelled for this file's focus checks (the copied double does not model it): focus() makes the element the
 // active element, blur() returns focus to the body, and removing the active element or an ancestor moves focus to the
-// body, as browsers do.
+// body, as browsers do (focus() and blur() are defined below, with their events).
 const isInside = (node: FakeNode | null, root: FakeNode): boolean => {
   for (let at = node; at !== null; at = at.parentNode) if (at === root) return true;
   return false;
 };
 fakeDocument.activeElement = fakeDocument.body;
-FakeElement.prototype.focus = function (this: FakeElement): void {
-  fakeDocument.activeElement = this;
-};
-FakeElement.prototype.blur = function (this: FakeElement): void {
-  if (fakeDocument.activeElement === this) fakeDocument.activeElement = fakeDocument.body;
-};
 const detach = FakeNode.prototype.removeChild;
 FakeNode.prototype.removeChild = function (this: FakeNode, child: FakeNode): FakeNode {
   const removed = detach.call(this, child);
   if (isInside(fakeDocument.activeElement, child)) fakeDocument.activeElement = fakeDocument.body;
   return removed;
 };
-// Also modelled (review 3): `isConnected`, and the `focusin` a browser fires when focus moves to another element,
-// delivered here to the document's own listeners (the history section listens there; React's listeners on the root
-// are not called, as before). Focus lost with a removed element fires nothing, as in browsers.
+// Also modelled (reviews 3 and 4): `isConnected`; the `focusout` (on the element left) and `focusin` (on the element
+// focused) a browser fires when focus moves to another element; and the `focusout` with no related target that blur()
+// — a click on the page's background — fires. They are delivered to the document's own listeners (the history section
+// listens there; React's listeners on the root are not called, as before). Focus lost with a removed element fires
+// nothing, as in browsers that follow the specification's focus fixup.
 function inDocument(node: FakeNode): boolean {
   let at = node;
   while (at.parentNode !== null) {
@@ -452,13 +448,23 @@ Object.defineProperty(FakeNode.prototype, "isConnected", {
     return inDocument(this);
   },
 });
+function toDocument(type: "focusin" | "focusout", target: FakeElement, relatedTarget: FakeElement | null): void {
+  const event = { type, target, relatedTarget, bubbles: true };
+  for (const capture of [true, false]) {
+    for (const entry of [...fakeDocument.listeners]) if (entry.type === type && entry.capture === capture) entry.listener(event);
+  }
+}
 FakeElement.prototype.focus = function (this: FakeElement): void {
   if (fakeDocument.activeElement === this || !inDocument(this)) return;
+  const left = fakeDocument.activeElement === fakeDocument.body ? null : fakeDocument.activeElement;
   fakeDocument.activeElement = this;
-  const event = { type: "focusin", target: this, bubbles: true };
-  for (const capture of [true, false]) {
-    for (const entry of [...fakeDocument.listeners]) if (entry.type === "focusin" && entry.capture === capture) entry.listener(event);
-  }
+  if (left) toDocument("focusout", left, this);
+  toDocument("focusin", this, left);
+};
+FakeElement.prototype.blur = function (this: FakeElement): void {
+  if (fakeDocument.activeElement !== this) return;
+  fakeDocument.activeElement = fakeDocument.body;
+  toDocument("focusout", this, null);
 };
 Object.defineProperty(globalThis, "sessionStorage", { value: tabSession, configurable: true, writable: true });
 Object.defineProperty(globalThis, "localStorage", { get: () => fakeWindow.localStorage, configurable: true });
@@ -942,7 +948,7 @@ afterEach(async () => {
   localBlocked = false;
   delete (fakeDocument as unknown as { visibilityState?: string }).visibilityState;
   assert.equal(windowListeners.filter((e) => e.type === "storage").length, 0, "every page removed its listeners");
-  assert.equal(fakeDocument.listeners.filter((e) => e.type === "focusin").length, 0, "and its focus listener");
+  assert.equal(fakeDocument.listeners.filter((e) => e.type === "focusin" || e.type === "focusout").length, 0, "and its focus listeners");
 });
 
 // ----------------------------------------------------------------------------
@@ -1515,6 +1521,49 @@ describe("focus when answers arrive in any order (review 3)", () => {
     assert.equal(activeLabel(), HISTORY_EMPTY, "not left for some later update to settle");
   });
 
+  it("focus that leaves a waiting keyboard removal's control and comes back: the move is made after all (review 4, F1)", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B, C], residue: false });
+    const page = await mountSection(section.Host);
+    const control = removeButton(page, "Title a1");
+    await keyPress(page, control);
+    removeButton(page, "Title b2").focus(); // Tab
+    control.focus(); // Shift+Tab
+    const next = removeLabelOf(page, "Title b2");
+    await section.held.remove.get(X)!.release("done", { items: [B, C], residue: false });
+    assert.equal(activeLabel(), next, "as if focus had never left: the next entry's Remove");
+  });
+
+  it("a click on the page's background while a keyboard removal waits: focus is not moved (review 4, F2)", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B, C], residue: false });
+    const page = await mountSection(section.Host);
+    await keyPress(page, removeButton(page, "Title a1"));
+    removeButton(page, "Title a1").blur(); // focus goes to the page itself: no focusin
+    await section.held.remove.get(X)!.release("done", { items: [B, C], residue: false });
+    assert.equal(activeLabel(), "BODY", "a later Space cannot remove another entry");
+  });
+
+  it("the same with a cancelled clear answered after the removal: focus is not moved (review 4, F2)", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B], residue: false });
+    const page = await mountSection(section.Host);
+    await cancelWhileClearing(page);
+    await keyPress(page, removeButton(page, "Title a1"));
+    removeButton(page, "Title a1").blur();
+    await section.held.remove.get(X)!.release("done", { items: [B], residue: false });
+    await section.held.clear[0].release("done");
+    assert.equal(activeLabel(), "BODY");
+  });
+
+  it("a cancelled clear whose 'Clear history' was replaced meanwhile: focus goes to the section, not lost (review 4, F4)", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B], residue: false });
+    const page = await mountSection(section.Host);
+    const first = await cancelWhileClearing(page);
+    await section.show({ items: [], residue: false }); // emptied elsewhere: focus went with that "Clear history"
+    await section.show({ items: [C], residue: false }); // a new entry: a new "Clear history"
+    assert.notEqual(buttonByText(page, "Clear history"), first);
+    await section.held.clear[0].release("done");
+    assert.equal(activeLabel(), HISTORY_HEADING);
+  });
+
   it("a held Enter makes one attempt: 'Delete leftover details' and Remove ignore its repeats", async () => {
     const section = sectionWithHeldAnswers({ items: [A, B, C], residue: true });
     const page = await mountSection(section.Host);
@@ -1819,6 +1868,127 @@ describe("storage that is missing, fails or cannot be read", () => {
     assert.ok(page.text().includes(HISTORY_RESIDUE_NOTICE), "a record that cannot read the older copy keeps the notice");
     assert.ok(buttonByText(page, HISTORY_RESIDUE_ACTION), "and its retry");
     assert.ok(browserLocal.contents().includes('"Title a1"'), "the details are indeed still there");
+  });
+
+  it("a page load that imports and pushes out an older copy's entries, then cannot read it: the notice is shown (review 4)", async () => {
+    storeHistory(Array.from({ length: 8 }, (_, i) => entryFor(id(0x100 + i))));
+    const older = [entryFor(X), entryFor(Y)].map((item) => ({ ...item, completedAt: 1 })); // older than the eight listed
+    storeLegacy(older);
+    idb.hooks.commit = () => {
+      browserLocal.failGet = true; // read in the import's transaction, refused right after it
+      return null;
+    };
+    const page = await loadPage();
+    idb.hooks.commit = undefined;
+    assert.ok(isRetired(stored(), X) && isRetired(stored(), Y), "both pushed out (retired) by the import");
+    assert.ok(browserLocal.contents().includes('"Title a1"'), "X's details are still stored in this browser");
+    assert.ok(page.text().includes(HISTORY_RESIDUE_NOTICE), "the notice says so");
+    assert.ok(buttonByText(page, HISTORY_RESIDUE_ACTION), "with its retry");
+  });
+
+  it("an 'incomplete' removal answered after a newer read that could not tell: the notice and its retry are shown (review 4)", async () => {
+    storeLegacy([entryFor(X), entryFor(Y)]);
+    const page = await loadPage();
+    assert.ok(!page.text().includes(HISTORY_RESIDUE_NOTICE));
+    const reads = browserLocal.getItem;
+    let commits = 0;
+    idb.hooks.commit = () => {
+      commits += 1;
+      if (commits !== 1) return null;
+      // While the removal commits, an older version's tab records Z (its own list still holds X), and its `storage`
+      // event makes this page read the list again (a newer request).
+      browserLocal.setItem(LEGACY_HISTORY_STORAGE_KEY, JSON.stringify([entryFor(Z), entryFor(X), entryFor(Y)]));
+      for (const entry of [...windowListeners]) {
+        if (entry.type === "storage") entry.listener({ type: "storage", key: LEGACY_HISTORY_STORAGE_KEY, storageArea: browserLocal });
+      }
+      // The removal's clean-up still reads the key (it changed: another import round); every read after that is refused.
+      let armed = true;
+      browserLocal.getItem = function (this: typeof browserLocal, key: string) {
+        const value = reads.call(browserLocal, key);
+        if (armed) {
+          armed = false;
+          browserLocal.failGet = true;
+        }
+        return value;
+      } as typeof browserLocal.getItem;
+      return null;
+    };
+    try {
+      await click(page, removeButton(page, "Title a1"));
+      await flush();
+    } finally {
+      idb.hooks.commit = undefined;
+      browserLocal.getItem = reads;
+    }
+    assert.ok(commits >= 3, `the removal, the newer read and the removal's second round committed (${commits})`);
+    assert.ok(browserLocal.contents().includes('"Title a1"'), "X's details are still stored");
+    assert.equal(announced(page), historyRemoveIncompleteStatus("Title a1"));
+    assert.ok(page.text().includes(HISTORY_RESIDUE_NOTICE), "the newer read could not tell; the removal could");
+    assert.ok(buttonByText(page, HISTORY_RESIDUE_ACTION));
+  });
+
+  it("the same with localStorage readable throughout: removed, announced, nothing left (review 4)", async () => {
+    storeLegacy([entryFor(X), entryFor(Y)]);
+    const page = await loadPage();
+    let commits = 0;
+    idb.hooks.commit = () => {
+      commits += 1;
+      if (commits !== 1) return null;
+      browserLocal.setItem(LEGACY_HISTORY_STORAGE_KEY, JSON.stringify([entryFor(Z), entryFor(X), entryFor(Y)]));
+      for (const entry of [...windowListeners]) {
+        if (entry.type === "storage") entry.listener({ type: "storage", key: LEGACY_HISTORY_STORAGE_KEY, storageArea: browserLocal });
+      }
+      return null;
+    };
+    try {
+      await click(page, removeButton(page, "Title a1"));
+      await flush();
+    } finally {
+      idb.hooks.commit = undefined;
+    }
+    assert.equal(announced(page), historyRemovedStatus("Title a1"));
+    assert.ok(!page.text().includes(HISTORY_RESIDUE_NOTICE));
+    assert.deepEqual(shownHistory(page), ["Title b2", "Title c3"], "Z, recorded by the older tab meanwhile, is imported");
+    assertDetailsGone(X, "Title a1");
+  });
+
+  it("'Delete leftover details' that cannot read the key back says it could not confirm, never that it failed (review 4)", async () => {
+    storeLegacy([entryFor(X), entryFor(Y)]);
+    browserLocal.failRemove.add(LEGACY_HISTORY_STORAGE_KEY);
+    const page = await loadPage();
+    await click(page, removeButton(page, "Title a1"));
+    assert.ok(page.text().includes(HISTORY_RESIDUE_NOTICE));
+    browserLocal.failRemove.clear();
+    const own = browserLocal as unknown as { removeItem: (key: string) => void };
+    own.removeItem = (key: string) => {
+      BrowserStorage.prototype.removeItem.call(browserLocal, key);
+      if (key === LEGACY_HISTORY_STORAGE_KEY) browserLocal.failGet = true; // deleted; reading it back is refused
+    };
+    try {
+      const errors = await toastErrors(() => click(page, buttonByText(page, HISTORY_RESIDUE_ACTION)!));
+      assert.equal(browserLocal.contents().includes(LEGACY_HISTORY_STORAGE_KEY), false, "it was in fact deleted");
+      assert.deepEqual(errors, [HISTORY_RESIDUE_FAILED], "'We couldn't confirm that …': true, since it could not be read back");
+      assert.ok(page.text().includes(HISTORY_RESIDUE_NOTICE), "not reported done: the retry stays");
+    } finally {
+      delete (browserLocal as unknown as { removeItem?: unknown }).removeItem;
+    }
+    browserLocal.failGet = false;
+    await click(page, buttonByText(page, HISTORY_RESIDUE_ACTION)!);
+    assert.equal(announced(page), HISTORY_RESIDUE_DELETED_STATUS, "readable again: checked, done");
+    assert.ok(!page.text().includes(HISTORY_RESIDUE_NOTICE));
+  });
+
+  it("a notice already shown stays when the tab is shown again and the re-read cannot check the key (review 4)", async () => {
+    storeLegacy([entryFor(X), entryFor(Y)]);
+    browserLocal.failRemove.add(LEGACY_HISTORY_STORAGE_KEY);
+    const page = await loadPage();
+    await click(page, removeButton(page, "Title a1"));
+    assert.ok(page.text().includes(HISTORY_RESIDUE_NOTICE));
+    browserLocal.failGet = true;
+    const attempts = browserLocal.readAttempts;
+    await visibility("visible");
+    assert.ok(browserLocal.readAttempts > attempts, "the re-read ran and reached the refused read");
+    assert.ok(page.text().includes(HISTORY_RESIDUE_NOTICE), "the notice stays");
   });
 
   it("malformed stored data never breaks the page", async () => {

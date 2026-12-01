@@ -66,6 +66,8 @@ describe("history copy", () => {
     for (const text of [HISTORY_CLEARED_INCOMPLETE_STATUS, historyRemoveIncompleteStatus("Clip"), HISTORY_RESIDUE_NOTICE]) {
       assert.match(text, /may still be stored in this browser\.$/, text);
     }
+    // Shown also when the deletion could not be read back: it must not say the deletion failed.
+    assert.match(HISTORY_RESIDUE_FAILED, /^We couldn't confirm that the leftover download details were deleted/);
     assert.equal(HISTORY_RESIDUE_ACTION, "Delete leftover details");
     assert.equal(HISTORY_RESIDUE_DELETED_STATUS, "Leftover download details deleted.");
   });

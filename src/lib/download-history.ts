@@ -56,24 +56,28 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  * after its job was recorded, so it can matter for about an hour at most.
  * Fingerprints are kept in two generations: a change made when the current
  * generation is RETIRED_GENERATION_MS (24 hours) old by this browser's clock
- * makes it the earlier one and drops the one before. So a fingerprint is
- * dropped only by a change whose browser time is 24 hours or more after that of
- * a change made after it was retired (the one that moved it into the earlier
- * generation): with a clock that is not changed, 24 hours after it was retired
- * at the earliest — 24 times what can matter. Only this browser's clock is read,
- * and only against itself: never against the Worker's. A clock that went back
- * (a generation starting in the future) merges the two generations into one
- * starting now, which drops nothing. Each generation also keeps at most
- * RETIRED_GENERATION_LIMIT fingerprints (the oldest go first), so storage stays
- * bounded whatever happens. Nothing rotates while the older builds' key cannot
- * be read, or where localStorage does not exist (a job whose details it holds
- * would need its fingerprint): fingerprints then leave by that count only. A
- * fingerprint can therefore be dropped while it may still matter only if
- * RETIRED_GENERATION_LIMIT or more other fingerprints are retired after it
- * within that hour, or two changes made within that hour read browser times 24
- * hours or more apart — the clock gaining more than 23 hours on real time
- * within the hour, in one jump or several (correcting a clock that was behind
- * counts). The design record derives both conditions from the code.
+ * makes it the earlier one and drops the one before. So a rotation drops a
+ * fingerprint only at a change whose browser time is 24 hours or more after
+ * that of a change made after it was retired (the one that moved it into the
+ * earlier generation): with a clock that is not changed, 24 hours after it was
+ * retired at the earliest — 24 times what can matter. Only this browser's clock
+ * is read, and only against itself: never against the Worker's. A clock that
+ * went back (a generation starting in the future) merges the two generations
+ * into one starting now, which drops nothing beyond the count limit. Each
+ * generation keeps at most RETIRED_GENERATION_LIMIT fingerprints (the oldest go
+ * first), so storage stays bounded whatever happens. Nothing rotates while the
+ * older builds' key cannot be read, or where localStorage does not exist (a job
+ * whose details it holds would need its fingerprint): fingerprints then leave
+ * by that count only. A fingerprint can therefore be dropped while it may still
+ * matter only if RETIRED_GENERATION_LIMIT or more other fingerprints are placed
+ * after it within that hour (retired; or kept by a rotation because an older
+ * build's copy still holds their details), or two changes made within that hour
+ * read browser times 24 hours or more apart — the clock gaining more than 23
+ * hours on real time within the hour, in one jump or several (correcting a
+ * clock that was behind counts). The design record derives both conditions from
+ * the code. The count limit also applies to a job whose details an older
+ * build's copy still holds: pushed out, it can be imported from that copy
+ * again.
  *
  * Older builds. They read and write `videofetch:history` in localStorage (a
  * plain `HistoryItem[]`). Every change made here first imports that key (its
@@ -298,7 +302,8 @@ function unique(values: string[]): string[] {
  * early; and waiting for the clock to catch up would keep fingerprints for as
  * long as the clock had been ahead. An unreadable start begins counting now. A
  * job whose details an older build still holds (`legacy`) stays retired
- * whatever its age: dropping it would let the next import list the job again.
+ * whatever its age (the count limit still applies): dropping it would let the
+ * next import list the job again.
  */
 function rotated(state: StoredHistory, legacy: readonly HistoryItem[], now: number): StoredHistory {
   if (!Number.isFinite(now)) return state;
@@ -412,12 +417,14 @@ export function legacyResidue(state: StoredHistory, legacy: readonly HistoryItem
   return legacy.filter((item) => isRetired(state, item.jobId));
 }
 
-/** `legacyChecked` false: the older builds' key could not be read, so whether details are left there is not known. */
-function viewOf(state: StoredHistory, legacy: readonly HistoryItem[], legacyChecked: boolean): HistoryView {
-  return {
-    items: state.items.slice(0, HISTORY_LIMIT),
-    residue: legacyChecked ? legacyResidue(state, legacy).length > 0 : null,
-  };
+/**
+ * The view of `state`, with what is known about the older builds' key (see
+ * LegacyAfter): residue null when no read of it succeeded and nothing left
+ * there is known.
+ */
+function viewOf(state: StoredHistory, legacy: LegacyAfter): HistoryView {
+  const residue = legacy.legacyChecked ? legacyResidue(state, legacy.legacyLeft).length > 0 : legacy.leftAtCommit ? true : null;
+  return { items: state.items.slice(0, HISTORY_LIMIT), residue };
 }
 
 // ---------------------------------------------------------------------------
@@ -581,22 +588,43 @@ function readRecord(db: IDBDatabase): Promise<StoredHistory | null> {
   });
 }
 
+/** What a clean-up of the older builds' key found, by its last read of the key (made after the commit). */
+type Cleanup =
+  /** Read as absent: absent before, or deleted and read back as absent. */
+  | { result: "absent" | "removed" }
+  /** It holds something other than what the transaction read: another import is needed. */
+  | { result: "changed"; seen: string }
+  /** It still holds details: deleting it threw, or it was read back unchanged. */
+  | { result: "kept"; seen: string }
+  /** No read succeeded: the first one was refused (nothing deleted), or deleting it returned but reading it back was refused. */
+  | { result: "unread" | "unverified" };
+
 /**
  * After a commit whose record has retired a job the older builds' key still
  * holds: deletes the key, but only if it still holds exactly what that
  * transaction read (an older tab may have written since). "changed" asks for
  * another import.
  */
-function removeImportedLegacy(storage: Storage | null, imported: string | null): "absent" | "removed" | "changed" | "failed" {
-  if (storage === null || imported === null) return "absent";
+function removeImportedLegacy(storage: Storage | null, imported: string | null): Cleanup {
+  if (storage === null || imported === null) return { result: "absent" };
+  let current: string | null;
   try {
-    const current = storage.getItem(LEGACY_HISTORY_STORAGE_KEY);
-    if (current === null) return "absent";
-    if (current !== imported) return "changed";
-    storage.removeItem(LEGACY_HISTORY_STORAGE_KEY);
-    return storage.getItem(LEGACY_HISTORY_STORAGE_KEY) === null ? "removed" : "failed";
+    current = storage.getItem(LEGACY_HISTORY_STORAGE_KEY);
   } catch {
-    return "failed";
+    return { result: "unread" };
+  }
+  if (current === null) return { result: "absent" };
+  if (current !== imported) return { result: "changed", seen: current };
+  try {
+    storage.removeItem(LEGACY_HISTORY_STORAGE_KEY);
+  } catch {
+    return { result: "kept", seen: current };
+  }
+  try {
+    const after = storage.getItem(LEGACY_HISTORY_STORAGE_KEY);
+    return after === null ? { result: "removed" } : { result: "kept", seen: after };
+  } catch {
+    return { result: "unverified" };
   }
 }
 
@@ -654,7 +682,41 @@ function notifyOtherTabs(env: HistoryEnvironment): void {
   }
 }
 
-type ChangeRun = { committed: Committed; legacyLeft: HistoryItem[]; legacyChecked: boolean } | null;
+/** What is known about the older builds' key once a change is over. */
+type LegacyAfter = {
+  /** Its entries, from the last read of it that succeeded after the commit. */
+  legacyLeft: HistoryItem[];
+  /** False when no read of it succeeded after the commit. */
+  legacyChecked: boolean;
+  /**
+   * Unchecked, but the transaction itself read details of jobs that have left
+   * the list there, and nothing deleted them since: they are left.
+   */
+  leftAtCommit: boolean;
+};
+
+type ChangeRun = ({ committed: Committed } & LegacyAfter) | null;
+
+/**
+ * The older builds' key after a change: the read made once it is over or,
+ * when that read is refused, the clean-up's last read (also made after the
+ * commit). With neither, only the transaction's own read is known.
+ */
+function legacyAfter(storage: Storage | null, committed: Committed, cleanup: Cleanup | null): LegacyAfter {
+  if (storage === null) return { legacyLeft: [], legacyChecked: true, leftAtCommit: false };
+  const after = readLegacy(storage);
+  if (after.readable) return { legacyLeft: parseLegacyHistory(after.raw), legacyChecked: true, leftAtCommit: false };
+  switch (cleanup?.result) {
+    case "absent":
+    case "removed":
+      return { legacyLeft: [], legacyChecked: true, leftAtCommit: false };
+    case "changed":
+    case "kept":
+      return { legacyLeft: parseLegacyHistory(cleanup.seen), legacyChecked: true, leftAtCommit: false };
+  }
+  const held = legacyResidue(committed.state, parseLegacyHistory(committed.legacyRaw)).length > 0;
+  return { legacyLeft: [], legacyChecked: false, leftAtCommit: held && cleanup?.result !== "unverified" };
+}
 
 /**
  * One change, end to end: the transaction, then the older builds' key —
@@ -673,23 +735,25 @@ async function change(env: HistoryEnvironment, mutation: HistoryMutation, verify
   if (first === null) return null;
   let committed = first;
   let anyChange = first.changed;
+  /** The last clean-up after the latest commit. */
+  let cleanup: Cleanup | null = null;
   for (let round = 1; ; round += 1) {
     // The older key is deleted only when it holds details of a job that has
     // left the list (B01). Deleting it is not atomic across tabs, so it is
     // not deleted otherwise: an older tab keeps its own list, and re-importing
     // it is harmless (listed and retired jobs are skipped).
     if (legacyResidue(committed.state, parseLegacyHistory(committed.legacyRaw)).length === 0) break;
-    const cleanup = removeImportedLegacy(env.localStorage, committed.legacyRaw);
-    if (cleanup === "removed") anyChange = true;
-    if (cleanup !== "changed" || round >= MAX_IMPORT_ROUNDS) break;
+    cleanup = removeImportedLegacy(env.localStorage, committed.legacyRaw);
+    if (cleanup.result === "removed") anyChange = true;
+    if (cleanup.result !== "changed" || round >= MAX_IMPORT_ROUNDS) break;
     const again = await transact(db, env, { kind: "sync" });
     if (again === null) break;
     committed = { ...again, decision: first.decision };
+    cleanup = null;
     anyChange ||= again.changed;
   }
   if (anyChange) notifyOtherTabs(env);
-  const after = readLegacy(env.localStorage);
-  return { committed, legacyLeft: parseLegacyHistory(after.raw), legacyChecked: env.localStorage === null || after.readable };
+  return { committed, ...legacyAfter(env.localStorage, committed, cleanup) };
 }
 
 // ---------------------------------------------------------------------------
@@ -708,7 +772,7 @@ export async function refreshHistory(env: HistoryEnvironment = browserHistoryEnv
   if (legacy.raw !== null) {
     const run = await change(env, { kind: "sync" });
     if (run === null) return { kind: "unavailable" };
-    return { kind: "ok", view: viewOf(run.committed.state, run.legacyLeft, run.legacyChecked) };
+    return { kind: "ok", view: viewOf(run.committed.state, run) };
   }
   let db: IDBDatabase;
   try {
@@ -718,7 +782,8 @@ export async function refreshHistory(env: HistoryEnvironment = browserHistoryEnv
   }
   const state = await readRecord(db);
   if (state === null) return { kind: "unavailable" };
-  return { kind: "ok", view: viewOf(state, [], env.localStorage === null || legacy.readable) };
+  const checked = env.localStorage === null || legacy.readable;
+  return { kind: "ok", view: viewOf(state, { legacyLeft: [], legacyChecked: checked, leftAtCommit: false }) };
 }
 
 export type RecordOutcome =
@@ -738,7 +803,7 @@ export async function recordFinishedJob(
 ): Promise<RecordOutcome> {
   const run = await change(env, { kind: "record", entry: historyEntryForJob(job, video, now) });
   if (run === null) return { kind: "failed" };
-  return { kind: run.committed.decision ?? "present", view: viewOf(run.committed.state, run.legacyLeft, run.legacyChecked) };
+  return { kind: run.committed.decision ?? "present", view: viewOf(run.committed.state, run) };
 }
 
 export type HistoryChangeOutcome =
@@ -756,7 +821,7 @@ export type HistoryChangeOutcome =
 
 /** After a deleting change: a copy that could not be checked counts as left, so its deletion is never reported as done. */
 function deletionView(run: NonNullable<ChangeRun>): HistoryView & { residue: boolean } {
-  const view = viewOf(run.committed.state, run.legacyLeft, run.legacyChecked);
+  const view = viewOf(run.committed.state, run);
   return { ...view, residue: view.residue ?? true };
 }
 

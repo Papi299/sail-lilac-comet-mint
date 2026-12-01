@@ -62,11 +62,14 @@ export type HistoryChangeKind = "done" | "incomplete" | "failed";
 
 type Announcement = { text: string; id: number };
 
-/** Where keyboard focus goes once the change it waits for is shown. */
+/**
+ * Where keyboard focus goes once the change it waits for is shown. `away`:
+ * focus is elsewhere than `from` (the person moved it), so it is not moved.
+ */
 type FocusIntent =
-  | { kind: "row"; jobId: string; index: number; from: HTMLElement }
+  | { kind: "row"; jobId: string; index: number; from: HTMLElement; away: boolean }
   /** Somewhere that does nothing when pressed: the emptied list, else the heading. */
-  | { kind: "section"; from: HTMLElement | null };
+  | { kind: "section"; from: HTMLElement | null; away: boolean };
 
 type Props = {
   items: HistoryItem[];
@@ -129,6 +132,7 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
     if (intent === null) return;
     if (intent.kind === "row" && items.some((item) => item.jobId === intent.jobId)) return;
     focusIntent.current = null;
+    if (intent.away) return;
     // The control the person used is still on the page: focus stays with it.
     if (intent.kind === "section" && intent.from?.isConnected) return;
     if (!focusIsFree(intent.from)) return;
@@ -141,17 +145,31 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
     else removeButtons.current[next]?.focus();
   }, [items, residue, focusTick]);
 
-  // Focus the person (or anything else) moves to another element cancels the
-  // move still waiting: an answer that arrives later never takes focus back.
-  // Focus lost with a removed control fires no `focusin`, so that case is left
-  // to `focusIsFree`.
+  // While focus is away from the control a waiting move started from — on
+  // another element, or on the page itself after a click on its background —
+  // that move is not made: an answer that arrives later never takes focus
+  // back. Focus returning to the control resumes it. Focus lost because the
+  // control was removed is not "away" (a removed control is disconnected, and
+  // browsers fire no `focusin` for it), so that case is left to `focusIsFree`.
   useEffect(() => {
     const onFocusIn = (event: FocusEvent) => {
       const intent = focusIntent.current;
-      if (intent !== null && event.target !== intent.from) focusIntent.current = null;
+      if (intent !== null) intent.away = event.target !== intent.from;
+    };
+    const onFocusOut = (event: FocusEvent) => {
+      const intent = focusIntent.current;
+      if (intent === null || event.target !== intent.from || event.relatedTarget !== null) return;
+      // Checked once the event is over: a control that was removed is not in the page by then.
+      queueMicrotask(() => {
+        if (focusIntent.current === intent && intent.from?.isConnected && document.activeElement !== intent.from) intent.away = true;
+      });
     };
     document.addEventListener("focusin", onFocusIn, true);
-    return () => document.removeEventListener("focusin", onFocusIn, true);
+    document.addEventListener("focusout", onFocusOut, true);
+    return () => {
+      document.removeEventListener("focusin", onFocusIn, true);
+      document.removeEventListener("focusout", onFocusOut, true);
+    };
   }, []);
 
   /**
@@ -162,7 +180,7 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
   function focusSectionAfter(from: HTMLElement | null) {
     const waiting = focusIntent.current;
     if (waiting?.kind === "row" && typeof document !== "undefined" && document.activeElement === waiting.from) return;
-    focusIntent.current = { kind: "section", from };
+    focusIntent.current = { kind: "section", from, away: false };
     setFocusTick((tick) => tick + 1);
   }
 
@@ -178,7 +196,7 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
     // removal it is not moved, so a later Space (to scroll) can never remove
     // another entry.
     const hadFocus = fromKeyboard && typeof document !== "undefined" && document.activeElement === button;
-    if (hadFocus) focusIntent.current = { kind: "row", jobId: item.jobId, index, from: button };
+    if (hadFocus) focusIntent.current = { kind: "row", jobId: item.jobId, index, from: button, away: false };
     try {
       const kind = await onRemove(item.jobId);
       if (kind === "failed") {
@@ -204,6 +222,8 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
     if (clearPending.current) return;
     clearPending.current = true;
     setClearError(null);
+    // The "Clear history" this dialog came from (Radix returns focus to it on Cancel).
+    const trigger = clearTrigger.current;
     try {
       const kind = await onClear();
       if (kind === "failed") {
@@ -216,7 +236,7 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
         // Cancelled while it ran: focus went back to "Clear history". Once the
         // emptied list no longer has it, focus is moved from there (or from
         // nowhere) — never from where the person has put it since.
-        focusSectionAfter(clearTrigger.current);
+        focusSectionAfter(trigger);
       }
     } finally {
       clearPending.current = false;

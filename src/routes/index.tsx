@@ -72,6 +72,7 @@ function Downloader() {
   const cancelRef = useRef<CancelController | null>(null);
   const historyRequests = useRef(0);
   const historyShown = useRef(0);
+  const residueShown = useRef(0);
 
   // VIDEOFETCH-DOWNLOAD-HISTORY-CONTROLS-AND-SIZE-UX-001 (B): the history is
   // one IndexedDB record shared by this browser's tabs; every change is one
@@ -84,11 +85,16 @@ function Downloader() {
   }
 
   function showHistory(request: number, view: HistoryView) {
-    if (request <= historyShown.current) return;
-    historyShown.current = request;
-    // `residue` null: the older version's copy could not be read, so whether
-    // details are left there is not known — the notice stays as it is shown.
-    setHistory((shown) => ({ items: view.items, residue: view.residue ?? shown.residue }));
+    // The list follows the newest answer. Whether details are left over
+    // follows the newest answer that could tell (`residue` null: it could not
+    // read the older version's copy), even one older than the list shown: an
+    // answer that could not tell never replaces one that could.
+    const residue = view.residue !== null && request > residueShown.current ? view.residue : null;
+    if (residue !== null) residueShown.current = request;
+    const newer = request > historyShown.current;
+    if (newer) historyShown.current = request;
+    if (!newer && residue === null) return;
+    setHistory((shown) => ({ items: newer ? view.items : shown.items, residue: residue ?? shown.residue }));
   }
 
   // This page reads the history after hydration, and again whenever another

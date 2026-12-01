@@ -640,6 +640,8 @@ export class LoggedLocalStorage implements Storage {
   readonly map = new Map<string, string>();
   readonly writes: string[] = [];
   failGet = false;
+  /** When a number: that many more reads succeed, then every read is refused (as with failGet). */
+  readsLeft: number | null = null;
   failSet = false;
   failRemove = false;
   clears = 0;
@@ -653,6 +655,10 @@ export class LoggedLocalStorage implements Storage {
     this.map.clear();
   }
   getItem(key: string) {
+    if (this.readsLeft !== null) {
+      if (this.readsLeft <= 0) this.failGet = true;
+      else this.readsLeft -= 1;
+    }
     if (this.failGet) throw domError("SecurityError", "storage blocked");
     return this.map.get(key) ?? null;
   }

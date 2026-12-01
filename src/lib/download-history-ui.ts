@@ -34,7 +34,12 @@ export const HISTORY_CLEAR_FAILED = "We couldn't clear the download history in t
 export const HISTORY_RESIDUE_NOTICE = "Details of some downloads removed from this list may still be stored in this browser.";
 export const HISTORY_RESIDUE_ACTION = "Delete leftover details";
 export const HISTORY_RESIDUE_DELETED_STATUS = "Leftover download details deleted.";
-export const HISTORY_RESIDUE_FAILED = "We couldn't delete the leftover download details in this browser.";
+/**
+ * "Delete leftover details" did not end in "done": nothing changed, deleting
+ * failed, or the deletion could not be read back to check — "confirm" is true
+ * in each case.
+ */
+export const HISTORY_RESIDUE_FAILED = "We couldn't confirm that the leftover download details were deleted in this browser.";
 
 /** The row's second line: quality and format, e.g. "720p · MP4". */
 export function historyItemDetails(item: Pick<HistoryItem, "quality" | "format">): string {

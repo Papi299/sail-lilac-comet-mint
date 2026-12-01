@@ -1217,12 +1217,13 @@ for at most `FILE_EXPIRATION_MINUTES` (at most 55 minutes) after it ended,
 then `EXPIRED` or `NOT_FOUND`, which is never recorded, and a job is retired
 only after it was recorded. Fingerprints are kept in two generations: a change
 made when the current generation is 24 hours old by this browser's clock
-makes it the earlier one and drops the one before. A fingerprint is therefore
-dropped only by a change whose browser time is 24 hours or more after that of a
-change made after it was retired (the rotation that moved it into the earlier
-generation): with a clock that is not changed, 24 hours after it was retired at
-the earliest. One whose job's details an older build's copy still holds
-is kept as long as they are (so that copy can never list it again). A clock that
+makes it the earlier one and drops the one before. A rotation therefore drops a
+fingerprint only at a change whose browser time is 24 hours or more after that
+of a change made after it was retired (the rotation that moved it into the
+earlier generation): with a clock that is not changed, 24 hours after it was
+retired at the earliest. One whose job's details an older build's copy still holds
+is kept as long as they are, within the count below (pushed out by it, that copy
+can list the job again). A clock that
 went back (a generation starting in the future) merges the two generations into
 one that starts then, which drops nothing (beyond the count below). Nothing
 rotates while the older key cannot be read, or where localStorage does not
@@ -1230,10 +1231,11 @@ exist: fingerprints then leave by the count only. Each generation holds at most
 5,000 (oldest out first), so storage stays bounded.
 Only the browser's clock is read, and only against itself. A fingerprint can be
 dropped while it may still matter only if 5,000 or more other fingerprints are
-retired after it within that hour, or two changes made within that hour read
-browser times 24 hours or more apart: the clock gaining more than 23 hours on
-real time within the hour, in one jump or several (correcting a clock that was
-behind counts). For scale: the control plane accepts at most
+placed after it within that hour (retired; or kept by a rotation because an older
+build's copy still holds their details), or two changes made within that hour
+read browser times 24 hours or more apart: the clock gaining more than 23 hours
+on real time within the hour, in one jump or several (correcting a clock that
+was behind counts). For scale: the control plane accepts at most
 `max(8, floor(RATE_LIMIT / 2))` new jobs a minute (10 at the default) per
 instance; that limit is process-local, so it scales with the number of
 instances.
