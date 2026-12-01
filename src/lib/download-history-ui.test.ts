@@ -55,13 +55,17 @@ describe("history copy", () => {
     assert.match(HISTORY_CLEAR_FAILED, /Nothing was changed\.$/, "a failed clear changed nothing, and says so");
   });
 
-  it("says what is still stored, and where: in this browser — never files, downloads or a server", () => {
+  it("says what may still be stored, and where: in this browser — never files, downloads or a server", () => {
     const left = [HISTORY_CLEARED_INCOMPLETE_STATUS, historyRemoveIncompleteStatus("Clip"), HISTORY_RESIDUE_NOTICE, HISTORY_RESIDUE_FAILED];
     for (const text of left) {
       assert.doesNotMatch(text, /file|server|account|cancel/i, text);
       assert.match(text, /in this browser\.$/, text);
     }
     assert.doesNotMatch(historyRemoveIncompleteStatus("Clip"), /^Removed “Clip” from history\./, "never the success wording");
+    // "may": also said when a deletion could not be checked afterwards, so it must not claim the details are there.
+    for (const text of [HISTORY_CLEARED_INCOMPLETE_STATUS, historyRemoveIncompleteStatus("Clip"), HISTORY_RESIDUE_NOTICE]) {
+      assert.match(text, /may still be stored in this browser\.$/, text);
+    }
     assert.equal(HISTORY_RESIDUE_ACTION, "Delete leftover details");
     assert.equal(HISTORY_RESIDUE_DELETED_STATUS, "Leftover download details deleted.");
   });
