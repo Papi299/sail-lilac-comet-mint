@@ -49,9 +49,10 @@ import {
  * clear dialog stays open with the reason, to try again or cancel).
  *
  * A page that loads with no history shows no section, as before. Once the
- * list has had entries on this page, emptying it — here or in another tab —
- * keeps the heading with a short "No recent downloads." line, which is where
- * focus goes after the last entry is removed or the history is cleared.
+ * section has been shown on this page (entries, or details left over), emptying
+ * it — here or in another tab — keeps the heading with a short "No recent
+ * downloads." line, which is where focus goes after the last entry is removed
+ * or the history is cleared.
  */
 
 const ANNOUNCEMENT_MS = 5_000;
@@ -63,7 +64,10 @@ type Announcement = { text: string; id: number };
 /** Where keyboard focus goes once the change it waits for is shown. */
 type FocusIntent =
   | { kind: "row"; jobId: string; index: number; from: HTMLElement }
-  | { kind: "list"; from: HTMLElement | null };
+  /** The emptied list (after a clear whose dialog was cancelled while it ran). */
+  | { kind: "list"; from: HTMLElement | null }
+  /** Somewhere that does nothing when pressed: the heading, or the emptied list. */
+  | { kind: "section"; from: HTMLElement };
 
 type Props = {
   items: HistoryItem[];
@@ -83,7 +87,8 @@ function focusIsFree(from: HTMLElement | null): boolean {
 
 export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteResidue }: Props) {
   const headingId = useId();
-  const [hadEntries, setHadEntries] = useState(items.length > 0);
+  /** Once shown (entries or left-over details), the section stays: announcements and focus need a place. */
+  const [shown, setShown] = useState(items.length > 0 || residue);
   const [announcement, setAnnouncement] = useState<Announcement | null>(null);
   const announcements = useRef(0);
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -91,6 +96,8 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
   const [clearError, setClearError] = useState<string | null>(null);
   const removeButtons = useRef<(HTMLButtonElement | null)[]>([]);
   const emptyLine = useRef<HTMLParagraphElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const clearTrigger = useRef<HTMLButtonElement>(null);
   const focusIntent = useRef<FocusIntent | null>(null);
   /** Changes already asked for and not yet answered: a second press waits for the first. */
   const pendingRemovals = useRef(new Set<string>());
@@ -99,7 +106,7 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
 
   // Derived from the props of this and earlier renders (React's documented
   // pattern for remembering a previous value without an effect).
-  if (items.length > 0 && !hadEntries) setHadEntries(true);
+  if ((items.length > 0 || residue) && !shown) setShown(true);
 
   // A live region announces DOM changes: each message is a new node (its own
   // key), so the same words said twice are announced twice; it is emptied a
@@ -122,12 +129,16 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
     if (intent.kind === "row" && items.some((item) => item.jobId === intent.jobId)) return;
     focusIntent.current = null;
     if (!focusIsFree(intent.from)) return;
+    if (intent.kind === "section") {
+      (emptyLine.current ?? heading.current)?.focus();
+      return;
+    }
     const next = intent.kind === "row" ? nextFocusIndex(intent.index, items.length) : items.length > 0 ? 0 : null;
     if (next === null) emptyLine.current?.focus();
     else removeButtons.current[next]?.focus();
   }, [items, residue]);
 
-  if (items.length === 0 && !hadEntries && !residue) return null;
+  if (!shown && items.length === 0 && !residue) return null;
 
   const labels = historyRemoveLabels(items);
 
@@ -175,24 +186,27 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
       if (confirmOpenRef.current) setDialogOpen(false);
       else {
         // Cancelled while it ran: focus went back to "Clear history", which
-        // the emptied list no longer has.
-        const active = typeof document === "undefined" ? null : (document.activeElement as HTMLElement | null);
-        focusIntent.current = { kind: "list", from: active };
+        // the emptied list no longer has. Only from there (or from nowhere)
+        // is it moved — never from where the person has put it since.
+        focusIntent.current = { kind: "list", from: clearTrigger.current };
       }
     } finally {
       clearPending.current = false;
     }
   }
 
-  async function deleteResidue(button: HTMLButtonElement) {
+  async function deleteResidue(button: HTMLButtonElement, fromKeyboard: boolean) {
     if (residuePending.current) return;
     residuePending.current = true;
-    const hadFocus = typeof document !== "undefined" && document.activeElement === button;
+    // As for Remove: focus follows a keyboard activation only, and lands where
+    // pressing a key does nothing (the heading, or the emptied list) — never on
+    // an entry's Remove control.
+    const hadFocus = fromKeyboard && typeof document !== "undefined" && document.activeElement === button;
     try {
       const kind = await onDeleteResidue();
       if (kind !== "done") return; // the page says why; the notice stays
       announce(HISTORY_RESIDUE_DELETED_STATUS);
-      if (hadFocus) focusIntent.current = { kind: "list", from: button };
+      if (hadFocus) focusIntent.current = { kind: "section", from: button };
     } finally {
       residuePending.current = false;
     }
@@ -202,12 +216,17 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
     <AlertDialog open={confirmOpen} onOpenChange={setDialogOpen}>
       <section aria-labelledby={headingId} className="space-y-4">
         <div className="flex min-h-8 items-center justify-between gap-3">
-          <h2 id={headingId} className="text-sm font-medium text-muted-foreground">
+          <h2 ref={heading} id={headingId} tabIndex={-1} className="text-sm font-medium text-muted-foreground outline-none">
             {HISTORY_HEADING}
           </h2>
           {items.length > 0 ? (
             <AlertDialogTrigger asChild>
-              <Button variant="ghost" size="sm" className="h-8 px-2 text-muted-foreground hover:text-foreground">
+              <Button
+                ref={clearTrigger}
+                variant="ghost"
+                size="sm"
+                className="h-8 px-2 text-muted-foreground hover:text-foreground"
+              >
                 {CLEAR_HISTORY_LABEL}
               </Button>
             </AlertDialogTrigger>
@@ -220,7 +239,10 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
               type="button"
               variant="outline"
               size="sm"
-              onClick={(event) => void deleteResidue(event.currentTarget)}
+              onClick={(event) => {
+                if (event.detail > 1) return;
+                void deleteResidue(event.currentTarget, event.detail === 0);
+              }}
             >
               {HISTORY_RESIDUE_ACTION}
             </Button>

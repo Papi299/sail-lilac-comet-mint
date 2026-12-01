@@ -207,9 +207,13 @@ describe("transitions (pure)", () => {
     assert.equal(rotated.next.retiredSince, T0 + RETIRED_GENERATION_MS);
   });
 
-  it("a clock that went back rotates nothing; an unreadable start begins counting now", () => {
+  it("a clock that went back drops nothing and counts again from now; an unreadable start begins counting now", () => {
     const s = state([], [historyJobKey(id(2))], [historyJobKey(id(1))], T0);
-    assert.equal(apply(s, { kind: "sync" }, [], T0 - 10 * RETIRED_GENERATION_MS).changed, false);
+    const back = apply(s, { kind: "sync" }, [], T0 - 10 * RETIRED_GENERATION_MS).next;
+    assert.deepEqual([back.retired, back.retiredEarlier], [[historyJobKey(id(2))], [historyJobKey(id(1))]], "nothing dropped");
+    assert.equal(back.retiredSince, T0 - 10 * RETIRED_GENERATION_MS, "not pinned to a start in the future");
+    const later = apply(back, { kind: "sync" }, [], T0 - 10 * RETIRED_GENERATION_MS + RETIRED_GENERATION_MS - 1).next;
+    assert.deepEqual(later.retiredEarlier, [historyJobKey(id(1))], "a full generation is counted from the correction");
     const restarted = apply(state([], [historyJobKey(id(2))], [], null), { kind: "sync" }, [], T0 + 5);
     assert.equal(restarted.next.retiredSince, T0 + 5);
     assert.deepEqual(restarted.next.retired, [historyJobKey(id(2))]);
@@ -237,6 +241,27 @@ describe("transitions (pure)", () => {
         }
       }
     }
+  });
+
+  it("a job whose details an older build still holds stays retired across any number of rotations", () => {
+    let s = apply(EMPTY_HISTORY, { kind: "remove", jobId: id(1) }, [], T0).next;
+    const leftover = [entry(1)];
+    for (let day = 1; day <= 5; day += 1) {
+      s = apply(s, { kind: "sync" }, leftover, T0 + day * RETIRED_GENERATION_MS).next;
+      assert.ok(isRetired(s, id(1)), `still retired on day ${day}`);
+      assert.deepEqual(s.items, [], `never imported again (day ${day})`);
+    }
+    const gone = apply(s, { kind: "sync" }, [], T0 + 8 * RETIRED_GENERATION_MS).next;
+    const goneLater = apply(gone, { kind: "sync" }, [], T0 + 9 * RETIRED_GENERATION_MS).next;
+    assert.ok(!isRetired(goneLater, id(1)), "dropped once the details are gone and two generations have passed");
+  });
+
+  it("while the older builds' key cannot be read, nothing is imported and no fingerprint is dropped", () => {
+    const s = state([entry(2)], [historyJobKey(id(9))], [historyJobKey(id(1))], T0);
+    const result = applyHistoryMutation(s, null, { kind: "record", entry: entry(3) }, T0 + 5 * RETIRED_GENERATION_MS);
+    assert.equal(result.decision, "recorded");
+    assert.deepEqual(result.next.retiredEarlier, [historyJobKey(id(1))], "not rotated away");
+    assert.deepEqual(result.next.retired, [historyJobKey(id(9))]);
   });
 
   it(`each generation keeps at most ${RETIRED_GENERATION_LIMIT} fingerprints, newest first`, () => {
@@ -383,6 +408,22 @@ describe("B01: a change is reported done only when the details are gone", () => 
     assert.equal(cleared.kind, "incomplete");
     assert.deepEqual(browser.listed(), []);
     assert.equal((await recordFinishedJob(job(1), null, 1, browser.tab("B"))).kind, "suppressed");
+  });
+
+  it("while localStorage refuses reads, Remove, Clear and 'Delete leftover details' change nothing and report failure", async () => {
+    const browser = new Browser();
+    await recordN(browser, [1, 2]);
+    browser.seedLegacy([entry(1)]);
+    const before = browser.idb.dump();
+    browser.local.failGet = true;
+    assert.deepEqual(await removeHistoryItem(id(1), browser.tab()), { kind: "failed" });
+    assert.deepEqual(await clearHistory([], browser.tab()), { kind: "failed" });
+    assert.deepEqual(await deleteHistoryResidue(browser.tab()), { kind: "failed" });
+    assert.equal(browser.idb.dump(), before, "nothing committed");
+    assert.equal((await recordFinishedJob(job(3), null, 3, browser.tab())).kind, "recorded", "recording does not delete: it goes on");
+    browser.local.failGet = false;
+    assert.equal((await removeHistoryItem(id(1), browser.tab())).kind, "done", "once readable, the older copy is checked and deleted");
+    assertDetailsGone(browser, 1);
   });
 
   it("without localStorage there is no older copy to check: changes commit and report done", async () => {
@@ -635,17 +676,23 @@ describe("B02: changes from several tabs never undo each other", () => {
         for (let s = 0; s < steps; s += 1) await browser.idb.step();
       }
       browser.idb.release();
-      await Promise.all(running);
+      const outcomes = await Promise.all(running);
       await browser.idb.settle();
       const order = commitOrder(
         browser,
         ops.map((op) => op.tab),
       );
+      assert.equal(order.length, ops.length, `run ${run}: every change committed`);
       let expected = initial;
       for (const tab of order) {
-        const op = ops.find((o) => o.tab === tab);
+        const index = ops.findIndex((o) => o.tab === tab);
+        const op = ops[index];
         assert.ok(op);
-        expected = applyHistoryMutation(expected, [], op.mutation, T0).next;
+        const step = applyHistoryMutation(expected, [], op.mutation, T0);
+        // What each tab was told matches its place in the order.
+        const reported = (outcomes[index] as { kind: string }).kind;
+        assert.equal(reported, op.mutation.kind === "record" ? step.decision : "done", `run ${run}: ${tab} reported ${reported}`);
+        expected = step.next;
       }
       assert.deepEqual(browser.state(), expected, `run ${run}: the stored record is the sequential result (order ${order.join(",")})`);
     }
@@ -736,6 +783,22 @@ describe("older builds' localStorage key", () => {
     assert.equal(browser.local.map.has(LEGACY_HISTORY_STORAGE_KEY), false);
   });
 
+  it("an older tab rewriting its key after every commit cannot keep a change importing forever (bounded rounds)", async () => {
+    const browser = new Browser();
+    browser.seedLegacy([entry(1)]);
+    let writes = 0;
+    browser.idb.hooks.commit = () => {
+      writes += 1;
+      browser.seedLegacy([entry(100 + writes), entry(1)]); // a new entry each time, as fast as the store commits
+      return null;
+    };
+    const read = await refreshHistory(browser.tab());
+    assert.equal(read.kind, "ok");
+    const changes = browser.idb.log.filter((line) => line.startsWith("begin") && line.includes("readwrite")).length;
+    assert.equal(changes, 3, "the first import and at most two more rounds");
+    browser.idb.hooks.commit = undefined;
+  });
+
   it("an import interrupted after its commit (tab closed) is finished by the next refresh, without duplicates", async () => {
     const browser = new Browser();
     browser.seedLegacy([entry(2), entry(1)]);
@@ -757,12 +820,22 @@ describe("older builds' localStorage key", () => {
 });
 
 describe("connections", () => {
-  it("a connection the browser closes is reopened by the next change; a version change closes it", async () => {
+  it("a connection the browser closes is reopened by the next change", async () => {
     const browser = new Browser();
     await recordN(browser, [1], "A");
     browser.idb.closeAllConnections();
     assert.equal((await removeHistoryItem(id(1), browser.tab())).kind, "done");
     const opens = browser.idb.log.filter((line) => line.startsWith("open A")).length;
     assert.equal(opens, 2, "opened again exactly once");
+  });
+
+  it("a newer build's upgrade request closes this tab's connection; the next change opens a new one", async () => {
+    const browser = new Browser();
+    await recordN(browser, [1], "A");
+    assert.equal(browser.idb.connections.size, 1, "tab A's");
+    browser.idb.fireVersionChange();
+    assert.equal(browser.idb.connections.size, 0, "every connection closed itself");
+    assert.equal((await recordFinishedJob(job(2), null, 2, browser.tab("A"))).kind, "recorded");
+    assert.equal(browser.idb.log.filter((line) => line.startsWith("open A")).length, 2);
   });
 });

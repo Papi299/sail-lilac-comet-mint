@@ -14,6 +14,7 @@ import {
   HISTORY_STORE_NAME,
   LEGACY_HISTORY_STORAGE_KEY,
   clearHistory,
+  historyJobKey,
   isRetired,
   parseStoredHistory,
   recordFinishedJob,
@@ -66,16 +67,22 @@ import { polledJob } from "@/lib/job-status-poll.fixtures";
  * Radix UI's dialog needs a real DOM, so this file alone swaps
  * `@/components/ui/alert-dialog` for history-route-lifecycle.dialog-double.tsx
  * (same parts, same open/confirm/cancel behaviour, rendered inline): the clear
- * confirm runs through the real section and the real page handler. Focus,
- * Escape and layout are checked in a real browser (the review kit).
+ * confirm runs through the real section and the real page handler. For the
+ * same reason Radix's Select and Switch are swapped for
+ * history-route-lifecycle.controls-double.tsx (a controlled value, Radix's
+ * placeholder rule), so the format selector's choice can be followed from the
+ * page to the request it sends. Focus, Escape and layout are checked in a real
+ * browser (the review kit).
  */
 
 const DIALOG_DOUBLE = new URL("./history-route-lifecycle.dialog-double.tsx", import.meta.url).href;
+const CONTROLS_DOUBLE = new URL("./history-route-lifecycle.controls-double.tsx", import.meta.url).href;
 
 // Node strips types from .ts but cannot load .tsx; see source-quality-render.test.ts.
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "@/components/ui/alert-dialog") return { url: DIALOG_DOUBLE, shortCircuit: true };
+    if (specifier === "@/components/ui/select" || specifier === "@/components/ui/switch") return { url: CONTROLS_DOUBLE, shortCircuit: true };
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
@@ -460,17 +467,28 @@ const json = (status: number, body: unknown) =>
 const network = {
   requests: [] as string[],
   plans: new Map<string, Array<() => Response | Promise<Response>>>(),
+  /** What an analysis answers (null: analysis is not part of the test). */
+  video: null as unknown,
+  /** The bodies of the downloads the page asked for. */
+  creates: [] as Array<{ formatId?: string }>,
 
   reset(): void {
     this.requests.length = 0;
     this.plans.clear();
+    this.video = null;
+    this.creates.length = 0;
   },
 
-  async fetch(input: unknown, init?: { method?: string }): Promise<Response> {
+  async fetch(input: unknown, init?: { method?: string; body?: unknown }): Promise<Response> {
     const path = String(input);
     const method = (init?.method ?? "GET").toUpperCase();
     network.requests.push(`${method} ${path}`);
     if (method === "GET" && path === "/api/access/session") return json(200, DEVELOPMENT_BYPASS);
+    if (method === "POST" && path === "/api/analyze" && network.video) return json(200, { success: true, video: network.video });
+    if (method === "POST" && path === "/api/download" && network.video) {
+      network.creates.push(JSON.parse(String(init?.body)) as { formatId?: string });
+      return json(200, jobFor(CREATED, "queued"));
+    }
     const status = /^\/api\/download\/([0-9a-f]{32})\/status$/.exec(path);
     if (status && method === "GET") {
       const plan = network.plans.get(status[1]);
@@ -498,6 +516,7 @@ const Y = id(0xb2);
 const Z = id(0xc3);
 const RUNNING = id(0xd4);
 const W = id(0xe5);
+const CREATED = id(0xf6);
 
 const jobFor = (jobId: string, status: PolledJob["status"]) =>
   polledJob(status, { jobId, title: `Title ${jobId.slice(-2)}`, thumbnail: null });
@@ -544,8 +563,13 @@ function holdStatus(
 }
 
 /** The history as a committed transaction left it (no notice to any page). */
-function storeHistory(items: HistoryItem[]): void {
-  const state: StoredHistory = { items, retired: [], retiredEarlier: [], retiredSince: null };
+function storeHistory(items: HistoryItem[], retiredJobs: string[] = []): void {
+  const state: StoredHistory = {
+    items,
+    retired: retiredJobs.map(historyJobKey),
+    retiredEarlier: [],
+    retiredSince: retiredJobs.length > 0 ? Date.now() : null,
+  };
   idb.seed(HISTORY_DB_NAME, HISTORY_STORE_NAME, HISTORY_RECORD_KEY, serializeStoredHistory(state));
 }
 
@@ -1104,6 +1128,86 @@ describe("removing from this page", () => {
     assert.equal(thisTabChanges() - before, 1, "one change was asked for");
     assert.deepEqual(storedIds(), [Y]);
     assert.equal(announced(page), historyRemovedStatus("Title a1"));
+  });
+});
+
+describe("details an older version left behind, on a page that lists nothing", () => {
+  it("deleting them keeps the section, says so, and shows the emptied list", async () => {
+    storeHistory([], [X]); // X was removed here earlier…
+    storeLegacy([entryFor(X)]); // …but an older version's copy of it could not be deleted
+    browserLocal.failRemove.add(LEGACY_HISTORY_STORAGE_KEY);
+    const page = await loadPage();
+    assert.deepEqual(shownHistory(page), [], "the removed job is not listed again");
+    assert.ok(page.text().includes(HISTORY_RESIDUE_NOTICE), "the section shows, to say what is left");
+    browserLocal.failRemove.clear();
+    await click(page, buttonByText(page, HISTORY_RESIDUE_ACTION)!);
+    assert.ok(!page.text().includes(HISTORY_RESIDUE_NOTICE));
+    assert.equal(announced(page), HISTORY_RESIDUE_DELETED_STATUS, "announced: the section, and its status region, stayed");
+    assert.ok(page.text().includes(HISTORY_EMPTY));
+    assertDetailsGone(X, "Title a1");
+  });
+});
+
+/** A direct audio file: Simple lists Audio only and MP3; Advanced lists MP3 and the original file. */
+const AUDIO_SOURCE = {
+  title: "Synthetic track",
+  thumbnail: null,
+  duration: 60,
+  source: "example.com",
+  extractor: "direct",
+  webpageUrl: "https://www.example.com/track.mp3",
+  formats: [
+    { id: "direct-original", resolution: "audio", width: null, height: null, fps: null, container: "mp3", videoCodec: null, audioCodec: "mp3", bitrate: null, fileSize: 2_900_000, hasVideo: false, hasAudio: true, formatNote: "audio/mpeg" },
+  ],
+  presets: [
+    { id: "preset:audio", label: "Audio only", resolution: "audio", container: "mp3", fileSize: 2_900_000, hasVideo: false, hasAudio: true, formatId: "preset:audio", videoCodec: null, audioCodec: "mp3", fps: null },
+    { id: "preset:mp3", label: "Audio only (MP3)", resolution: "audio", container: "mp3", fileSize: null, hasVideo: false, hasAudio: true, formatId: "preset:mp3", videoCodec: null, audioCodec: "mp3", fps: null },
+  ],
+  capabilities: { mp3: true, merge: true },
+};
+
+async function analyzed(): Promise<Page> {
+  network.video = AUDIO_SOURCE;
+  const page = await loadPage();
+  const [input] = findAll(page.container, (e) => e.tagName === "INPUT" && e.getAttribute("aria-label") === "Video URL");
+  await typeInto(page, input, "https://www.example.com/track.mp3");
+  await click(page, buttonByText(page, "Analyze Video")!);
+  await waitFor(() => page.text().includes("Choose quality and format"), "the format selector");
+  return page;
+}
+
+const switchAdvanced = (page: Page) => click(page, findAll(page.container, (e) => e.getAttribute("role") === "switch")[0]);
+const downloadDisabled = (page: Page) => buttonByText(page, "Download")?.getAttribute("disabled") === "";
+const placeholder = (page: Page) => findAll(page.container, (e) => e.hasAttribute("data-placeholder")).map((e) => e.textContent);
+const option = (page: Page, value: string) => findAll(page.container, (e) => e.getAttribute("data-value") === value)[0];
+
+describe("what the format selector shows is what is sent", () => {
+  it("a Simple choice that Advanced does not list: nothing selected there and Download off; back in Simple it is shown and sent", async () => {
+    const page = await analyzed();
+    assert.ok(!downloadDisabled(page), "Simple starts on 'Audio only', a listed choice");
+    await switchAdvanced(page);
+    assert.deepEqual(placeholder(page), ["Select format"], "Advanced shows nothing selected, not a hidden choice");
+    assert.ok(downloadDisabled(page), "nothing hidden can be sent");
+    assert.ok(page.text().includes("Estimated size: unavailable"));
+    await switchAdvanced(page);
+    assert.deepEqual(placeholder(page), [], "the choice is shown again");
+    assert.ok(page.text().includes("Estimated size: 2.8 MB"));
+    await click(page, buttonByText(page, "Download")!);
+    assert.deepEqual(network.creates.map((c) => c.formatId), ["preset:audio"]);
+  });
+
+  it("an Advanced choice that Simple does not list: nothing selected in Simple; back in Advanced it is shown and sent", async () => {
+    const page = await analyzed();
+    await switchAdvanced(page);
+    await click(page, option(page, "direct-original"));
+    assert.ok(!downloadDisabled(page));
+    await switchAdvanced(page);
+    assert.deepEqual(placeholder(page), ["Select quality"]);
+    assert.ok(page.text().includes("Choose a quality"), "the Format box claims no container");
+    assert.ok(downloadDisabled(page));
+    await switchAdvanced(page);
+    await click(page, buttonByText(page, "Download")!);
+    assert.deepEqual(network.creates.map((c) => c.formatId), ["direct-original"]);
   });
 });
 

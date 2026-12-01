@@ -165,6 +165,11 @@ export class FakeIndexedDB {
     for (const connection of [...this.connections]) connection.forceClose();
   }
 
+  /** A newer build asking to upgrade the database: every open connection gets `versionchange`. */
+  fireVersionChange(): void {
+    for (const connection of [...this.connections]) connection.onversionchange?.call(connection, new FakeEvent("versionchange", connection));
+  }
+
   /** A tab going away: its connections close and its transactions that have not committed abort. */
   closeTab(factory: IDBFactory): void {
     const tab = (factory as unknown as FakeFactory).name;

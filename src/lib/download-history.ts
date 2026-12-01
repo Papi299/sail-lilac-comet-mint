@@ -58,7 +58,8 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  * generation is RETIRED_GENERATION_MS (24 hours) old by this browser's clock
  * makes it the earlier one and drops the one before. Each fingerprint is
  * therefore kept at least 24 hours of browser-clock time — 24 times what can
- * matter — and then dropped, so the list does not outlive its purpose. Each
+ * matter — and then dropped, so the list does not outlive its purpose (one
+ * whose details an older build still holds is kept as long as they are). Each
  * generation also keeps at most RETIRED_GENERATION_LIMIT fingerprints (the
  * oldest go first), so storage stays bounded whatever happens. Only this
  * browser's clock is read, and only against itself: never against the
@@ -78,8 +79,16 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  *
  * Failures. IndexedDB missing, refusing to open, or failing a transaction means
  * the change did not happen and is reported as such; nothing falls back to a
- * weaker store. Nothing here sends a request, touches the tab's session storage
- * (the LD-4b active-job record), or any key but `videofetch:history`.
+ * weaker store. A Remove or Clear is also refused while localStorage exists
+ * but cannot be read (an older build's copy could not be checked). Nothing here
+ * sends a request, touches the tab's session storage (the LD-4b active-job
+ * record), or any key but `videofetch:history`.
+ *
+ * Not atomic: deleting the older builds' key is a compare-and-remove in
+ * localStorage, which has no cross-tab transactions. An older tab's write that
+ * lands within the browser's cross-tab propagation delay of the deletion can be
+ * deleted before it is imported (that older tab's newest entry is then lost
+ * from the list; nothing removed comes back).
  */
 
 export const HISTORY_DB_NAME = "videofetch-history";
@@ -260,20 +269,29 @@ function unique(values: string[]): string[] {
 
 /**
  * Starts a new generation when the current one is RETIRED_GENERATION_MS old:
- * it becomes the earlier one, and the one before is dropped. A clock that went
- * back (a negative age) rotates nothing; an unreadable start begins counting now.
+ * it becomes the earlier one, and the one before is dropped. A start in the
+ * future (the clock went back) or an unreadable one begins counting again now,
+ * so a clock change only ever keeps fingerprints longer. A job whose details an
+ * older build still holds (`legacy`) stays retired whatever its age: dropping
+ * it would let the next import list the job again.
  */
-function rotated(state: StoredHistory, now: number): StoredHistory {
+function rotated(state: StoredHistory, legacy: readonly HistoryItem[], now: number): StoredHistory {
   if (!Number.isFinite(now)) return state;
   const holding = state.retired.length > 0 || state.retiredEarlier.length > 0;
-  if (state.retiredSince === null) return holding ? { ...state, retiredSince: now } : state;
+  if (state.retiredSince === null || state.retiredSince > now) {
+    return holding ? { ...state, retiredSince: now } : state;
+  }
   if (now - state.retiredSince < RETIRED_GENERATION_MS) return state;
-  return {
+  const next: StoredHistory = {
     items: state.items,
     retired: [],
     retiredEarlier: state.retired,
     retiredSince: state.retired.length > 0 ? now : null,
   };
+  const leftOver = legacy
+    .filter((item) => isRetired(state, item.jobId) && !isRetired(next, item.jobId))
+    .map((item) => historyJobKey(item.jobId));
+  return leftOver.length > 0 ? retire(next, leftOver, now) : next;
 }
 
 /** Retires `keys` (newest first) into the current generation, keeping at most RETIRED_GENERATION_LIMIT there. */
@@ -323,12 +341,14 @@ function sameState(a: StoredHistory, b: StoredHistory): boolean {
  */
 export function applyHistoryMutation(
   state: StoredHistory,
-  legacy: readonly HistoryItem[],
+  legacy: readonly HistoryItem[] | null,
   mutation: HistoryMutation,
   now: number,
 ): MutationResult {
+  // `legacy` null: the older builds' key could not be read. Nothing is then
+  // imported, and no fingerprint is dropped (one might still guard details there).
   // Entries beyond the limit (imported, or in a record written by hand) leave like any pushed-out entry.
-  const base = capped(importLegacy(rotated(state, now), legacy), now);
+  const base = legacy === null ? capped(state, now) : capped(importLegacy(rotated(state, legacy, now), legacy), now);
   let next = base;
   let decision: RecordDecision | null = null;
   switch (mutation.kind) {
@@ -463,9 +483,17 @@ type Committed = { state: StoredHistory; changed: boolean; decision: RecordDecis
  * Runs `mutation` as ONE readwrite transaction: read the record and the older
  * builds' key, compute, write only if something changed. Resolves when the
  * transaction has committed (durably where the browser supports it); null when
- * it did not — then nothing at all was written.
+ * it did not — then nothing at all was written. A change that deletes
+ * (`verifyLegacy`) is refused when localStorage exists but cannot be read: an
+ * older build's copy of the details could not be checked, so no deletion could
+ * be reported truthfully.
  */
-function transact(db: IDBDatabase, env: HistoryEnvironment, mutation: HistoryMutation): Promise<Committed | null> {
+function transact(
+  db: IDBDatabase,
+  env: HistoryEnvironment,
+  mutation: HistoryMutation,
+  verifyLegacy = false,
+): Promise<Committed | null> {
   return new Promise((resolve) => {
     let committed: Committed | null = null;
     let tx: IDBTransaction;
@@ -488,7 +516,12 @@ function transact(db: IDBDatabase, env: HistoryEnvironment, mutation: HistoryMut
         }
         // Inside the transaction: no other change can commit between this read and the write below.
         const legacy = readLegacy(env.localStorage);
-        const result = applyHistoryMutation(state, parseLegacyHistory(legacy.raw), mutation, env.now());
+        const unknown = env.localStorage !== null && !legacy.readable;
+        if (unknown && verifyLegacy) {
+          tx.abort();
+          return;
+        }
+        const result = applyHistoryMutation(state, unknown ? null : parseLegacyHistory(legacy.raw), mutation, env.now());
         if (result.changed) store.put(serializeStoredHistory(result.next), HISTORY_RECORD_KEY);
         committed = { state: result.next, changed: result.changed, decision: result.decision, legacyRaw: legacy.raw };
       };
@@ -587,14 +620,14 @@ function notifyOtherTabs(env: HistoryEnvironment): void {
   }
 }
 
-type ChangeRun = { committed: Committed; legacyLeft: HistoryItem[] } | null;
+type ChangeRun = { committed: Committed; legacyLeft: HistoryItem[]; legacyChecked: boolean } | null;
 
 /**
  * One change, end to end: the transaction, then the older builds' key —
  * imported again (bounded) if an older tab wrote it meanwhile — then the
  * notice to the other tabs. Null when the first transaction did not commit.
  */
-async function change(env: HistoryEnvironment, mutation: HistoryMutation): Promise<ChangeRun> {
+async function change(env: HistoryEnvironment, mutation: HistoryMutation, verifyLegacy = false): Promise<ChangeRun> {
   if (env.indexedDB === null) return null;
   let db: IDBDatabase;
   try {
@@ -602,7 +635,7 @@ async function change(env: HistoryEnvironment, mutation: HistoryMutation): Promi
   } catch {
     return null;
   }
-  const first = await transact(db, env, mutation);
+  const first = await transact(db, env, mutation, verifyLegacy);
   if (first === null) return null;
   let committed = first;
   let anyChange = first.changed;
@@ -616,7 +649,8 @@ async function change(env: HistoryEnvironment, mutation: HistoryMutation): Promi
     anyChange ||= again.changed;
   }
   if (anyChange) notifyOtherTabs(env);
-  return { committed, legacyLeft: parseLegacyHistory(readLegacy(env.localStorage).raw) };
+  const after = readLegacy(env.localStorage);
+  return { committed, legacyLeft: parseLegacyHistory(after.raw), legacyChecked: env.localStorage === null || after.readable };
 }
 
 // ---------------------------------------------------------------------------
@@ -683,10 +717,10 @@ export async function removeHistoryItem(
   jobId: string,
   env: HistoryEnvironment = browserHistoryEnvironment(),
 ): Promise<HistoryChangeOutcome> {
-  const run = await change(env, { kind: "remove", jobId });
+  const run = await change(env, { kind: "remove", jobId }, true);
   if (run === null) return { kind: "failed" };
   const view = viewOf(run.committed.state, run.legacyLeft);
-  const left = run.legacyLeft.some((item) => item.jobId === jobId);
+  const left = !run.legacyChecked || run.legacyLeft.some((item) => item.jobId === jobId);
   return { kind: left ? "incomplete" : "done", view };
 }
 
@@ -700,18 +734,18 @@ export async function clearHistory(
   shownJobIds: readonly string[] = [],
   env: HistoryEnvironment = browserHistoryEnvironment(),
 ): Promise<HistoryChangeOutcome> {
-  const run = await change(env, { kind: "clear", shownJobIds });
+  const run = await change(env, { kind: "clear", shownJobIds }, true);
   if (run === null) return { kind: "failed" };
   const view = viewOf(run.committed.state, run.legacyLeft);
-  return { kind: view.residue ? "incomplete" : "done", view };
+  return { kind: view.residue || !run.legacyChecked ? "incomplete" : "done", view };
 }
 
-/** Deletes details left in the older builds' key for jobs that have left the list (the page's "Delete them"). */
+/** Deletes details left in the older builds' key for jobs that have left the list (the page's "Delete leftover details"). */
 export async function deleteHistoryResidue(env: HistoryEnvironment = browserHistoryEnvironment()): Promise<HistoryChangeOutcome> {
-  const run = await change(env, { kind: "sync" });
+  const run = await change(env, { kind: "sync" }, true);
   if (run === null) return { kind: "failed" };
   const view = viewOf(run.committed.state, run.legacyLeft);
-  return { kind: view.residue ? "incomplete" : "done", view };
+  return { kind: view.residue || !run.legacyChecked ? "incomplete" : "done", view };
 }
 
 /**
