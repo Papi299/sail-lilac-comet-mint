@@ -718,7 +718,7 @@ describe("B01: a change is reported done only when the details are gone", () => 
     }
   });
 
-  it("a clean-up whose deletion throws, then a refused final read: incomplete, from what the clean-up read (review 5)", async () => {
+  it("a clean-up whose deletion throws, then a refused final read: incomplete, never done (review 5)", async () => {
     const browser = new Browser();
     browser.seedLegacy([entry(1), entry(2)]);
     browser.local.failRemove = true;
@@ -731,6 +731,22 @@ describe("B01: a change is reported done only when the details are gone", () => 
     assert.equal(deleted.kind, "incomplete", "never 'done' while the details are there");
     assert.equal(deleted.kind === "incomplete" && deleted.view.residue, true);
     assert.ok(browser.local.map.get(LEGACY_HISTORY_STORAGE_KEY)?.includes('"Clip 1"'));
+  });
+
+  it("removing a job the older copy does not hold, when the clean-up's deletion throws and the final read is refused: done (review 6)", async () => {
+    const browser = new Browser();
+    browser.seedLegacy([entry(1), entry(3)]);
+    browser.local.failRemove = true;
+    assert.equal((await removeHistoryItem(id(1), browser.tab())).kind, "incomplete", "job 1's details stay in the older copy");
+    assert.equal((await recordFinishedJob(job(4), null, 1_700_000_000_004, browser.tab())).kind, "recorded");
+    browser.local.readsLeft = 2; // the transaction's read and the clean-up's read; the final read is refused
+    const removed = await removeHistoryItem(id(4), browser.tab());
+    browser.local.readsLeft = null;
+    browser.local.failGet = false;
+    browser.local.failRemove = false;
+    assert.equal(removed.kind, "done", "the clean-up read the older copy after the commit: it does not hold job 4");
+    assert.equal(removed.kind === "done" && removed.view.residue, true, "job 1's leftover details are still offered for deletion");
+    assert.ok(!browser.everything().includes(id(4)));
   });
 
   it("a clean-up that reads back a newer value without removed jobs' details: done, from that read (review 5)", async () => {

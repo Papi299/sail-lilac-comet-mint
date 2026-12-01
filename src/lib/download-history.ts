@@ -608,7 +608,10 @@ type Cleanup =
   | { result: "absent" | "removed" }
   /** It holds something other than what the transaction read: another import is needed. */
   | { result: "changed"; seen: string }
-  /** Read back non-null: deleting it threw, or it holds a value again (possibly another tab's newer write). */
+  /**
+   * It still holds a value: deleting it threw (`seen`: the read before that
+   * attempt), or it was read back non-null (possibly another tab's newer write).
+   */
   | { result: "kept"; seen: string }
   /** The first read was refused (nothing was deleted); or it was deleted, but no read after the deletion succeeded. */
   | { result: "unread" | "unverified" };
@@ -701,9 +704,11 @@ type LegacyAfter = {
   /** Its entries, as the last read that tells what it holds now found them (see legacyAfter). */
   legacyLeft: HistoryItem[];
   /**
-   * False when what it holds now is not known: no read of it succeeded after
-   * the commit, or none after a deletion that returned. True where
-   * localStorage does not exist (no page of the site can hold an older copy).
+   * False when what it holds now is not known: no read of it succeeded once
+   * the change had committed (the clean-up's read counts, also when a later
+   * import round could not read the key), or none after a deletion that
+   * returned. True where localStorage does not exist (no page of the site can
+   * hold an older copy).
    */
   legacyChecked: boolean;
   /**
@@ -717,8 +722,9 @@ type ChangeRun = ({ committed: Committed } & LegacyAfter) | null;
 
 /**
  * The older builds' key after a change: the read made once it is over or,
- * when that read is refused, the clean-up's last read (also made after the
- * commit). With neither, only the transaction's own read is known.
+ * when that read is refused, the clean-up's last read (made after one of the
+ * change's commits, with no read of the key since). With neither, only the
+ * transaction's own read is known.
  */
 function legacyAfter(storage: Storage | null, committed: Committed, cleanup: Cleanup | null): LegacyAfter {
   if (storage === null) return { legacyLeft: [], legacyChecked: true, leftAtCommit: false };
@@ -753,7 +759,7 @@ async function change(env: HistoryEnvironment, mutation: HistoryMutation, verify
   if (first === null) return null;
   let committed = first;
   let anyChange = first.changed;
-  /** The last clean-up after the latest commit. */
+  /** The clean-up whose read of the key is the latest: the last one, kept across a later round that could not read the key. */
   let cleanup: Cleanup | null = null;
   for (let round = 1; ; round += 1) {
     // The older key is deleted only when it holds details of a job that has
