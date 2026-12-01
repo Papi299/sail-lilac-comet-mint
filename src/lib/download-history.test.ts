@@ -515,7 +515,8 @@ describe("B02: changes from several tabs never undo each other", () => {
         await recordN(browser, [1, 2, 3]);
         const remove = () => removeHistoryItem(id(1), browser.tab("R"));
         const clear = () => clearHistory([], browser.tab("C"));
-        await (removeFirst ? interleave(browser, offset, remove, clear) : interleave(browser, offset, clear, remove));
+        const outcomes = await (removeFirst ? interleave(browser, offset, remove, clear) : interleave(browser, offset, clear, remove));
+        assert.deepEqual(outcomes.map((o) => o.kind), ["done", "done"], `offset ${offset}: both reported done`);
         assert.deepEqual(browser.listed(), [], `offset ${offset}`);
         for (const n of [1, 2, 3]) {
           assert.ok(isRetired(browser.state(), id(n)), `offset ${offset}: ${n} retired`);
@@ -745,16 +746,27 @@ describe("the tab's channel", () => {
 });
 
 describe("older builds' localStorage key", () => {
-  it("is imported once, in order, then deleted; an older build then reads an empty list without failing", async () => {
+  it("is imported in order and left in place for older tabs — until one of its jobs leaves the list; then it is deleted", async () => {
     const browser = new Browser();
     browser.seedLegacy([entry(3), entry(2), entry(1)]);
+    const raw = browser.local.map.get(LEGACY_HISTORY_STORAGE_KEY);
     const read = await refreshHistory(browser.tab());
     assert.deepEqual(read.kind === "ok" ? read.view.items.map((i) => i.jobId) : null, [id(3), id(2), id(1)]);
-    assert.equal(browser.local.map.has(LEGACY_HISTORY_STORAGE_KEY), false);
-    // main ffe2629a's loadHistory, verbatim in behaviour:
-    const raw = browser.local.getItem(LEGACY_HISTORY_STORAGE_KEY);
-    const olderBuildSees = raw ? (JSON.parse(raw) as unknown[]) : [];
-    assert.deepEqual(olderBuildSees, []);
+    assert.equal(browser.local.map.get(LEGACY_HISTORY_STORAGE_KEY), raw, "an import alone leaves the key exactly as it was");
+    // main ffe2629a's loadHistory, in behaviour: an older build still reads its own list.
+    const olderBuildSees = JSON.parse(browser.local.getItem(LEGACY_HISTORY_STORAGE_KEY) ?? "[]") as unknown[];
+    assert.equal(olderBuildSees.length, 3);
+    assert.equal((await removeHistoryItem(id(2), browser.tab())).kind, "done");
+    assert.equal(browser.local.map.has(LEGACY_HISTORY_STORAGE_KEY), false, "a job in it left the list: the key is deleted");
+    assertDetailsGone(browser, 2);
+    assert.deepEqual(browser.listed(), [id(3), id(1)]);
+  });
+
+  it("importing the same older list again and again lists each job once", async () => {
+    const browser = new Browser();
+    browser.seedLegacy([entry(2), entry(1)]);
+    for (const tab of ["A", "B", "A"]) await refreshHistory(browser.tab(tab));
+    assert.deepEqual(browser.listed(), [id(2), id(1)]);
   });
 
   it("an older tab writing a removed job back: dropped at the next refresh, its details deleted", async () => {
@@ -767,55 +779,67 @@ describe("older builds' localStorage key", () => {
     assertDetailsGone(browser, 1);
   });
 
-  it("an older tab writing between import and deletion is imported in another round, not lost", async () => {
+  it("a plain import never deletes what an older tab writes meanwhile: the next refresh imports it", async () => {
     const browser = new Browser();
     browser.seedLegacy([entry(1)]);
     let wrote = false;
     browser.idb.hooks.commit = () => {
       if (!wrote) {
         wrote = true;
-        browser.seedLegacy([entry(4), entry(1)]); // lands after the import read, before the cleanup
+        browser.seedLegacy([entry(4), entry(1)]); // lands after the import read
       }
       return null;
     };
+    await refreshHistory(browser.tab());
+    browser.idb.hooks.commit = undefined;
+    assert.equal(browser.local.map.has(LEGACY_HISTORY_STORAGE_KEY), true, "not deleted: nothing in it had left the list");
     const read = await refreshHistory(browser.tab());
     assert.deepEqual(read.kind === "ok" ? read.view.items.map((i) => i.jobId) : null, [id(4), id(1)]);
+  });
+
+  it("when the key must be deleted, an older tab's write since the read is imported in another round first, not lost", async () => {
+    const browser = new Browser();
+    await recordN(browser, [1]);
+    await removeHistoryItem(id(1), browser.tab()); // job 1 is retired…
+    browser.seedLegacy([entry(1)]); // …and an older tab writes it back
+    let wrote = false;
+    browser.idb.hooks.commit = () => {
+      if (!wrote) {
+        wrote = true;
+        browser.seedLegacy([entry(4), entry(1)]); // a new job, after the read, before the deletion
+      }
+      return null;
+    };
+    const read = await refreshHistory(browser.tab("B"));
+    browser.idb.hooks.commit = undefined;
+    assert.deepEqual(read.kind === "ok" ? read.view : null, { items: [entry(4)], residue: false });
     assert.equal(browser.local.map.has(LEGACY_HISTORY_STORAGE_KEY), false);
+    assertDetailsGone(browser, 1);
   });
 
   it("an older tab rewriting its key after every commit cannot keep a change importing forever (bounded rounds)", async () => {
     const browser = new Browser();
-    browser.seedLegacy([entry(1)]);
+    await recordN(browser, [1]);
+    await removeHistoryItem(id(1), browser.tab()); // job 1 retired
+    browser.seedLegacy([entry(1)]); // left-over details: the key must be deleted
+    const before = browser.idb.log.length;
     let writes = 0;
     browser.idb.hooks.commit = () => {
       writes += 1;
       browser.seedLegacy([entry(100 + writes), entry(1)]); // a new entry each time, as fast as the store commits
       return null;
     };
-    const read = await refreshHistory(browser.tab());
-    assert.equal(read.kind, "ok");
-    const changes = browser.idb.log.filter((line) => line.startsWith("begin") && line.includes("readwrite")).length;
-    assert.equal(changes, 3, "the first import and at most two more rounds");
+    const outcome = await deleteHistoryResidue(browser.tab("B"));
     browser.idb.hooks.commit = undefined;
+    const changes = browser.idb.log.slice(before).filter((line) => line.startsWith("begin") && line.includes("readwrite")).length;
+    assert.equal(changes, 3, "the first transaction and at most two more rounds");
+    assert.equal(outcome.kind, "incomplete", "the key still holds details: not reported as done");
   });
 
-  it("an import interrupted after its commit (tab closed) is finished by the next refresh, without duplicates", async () => {
-    const browser = new Browser();
-    browser.seedLegacy([entry(2), entry(1)]);
-    browser.local.failRemove = true; // the cleanup never happens in this tab
-    await refreshHistory(browser.tab("A"));
-    assert.equal(browser.local.map.has(LEGACY_HISTORY_STORAGE_KEY), true);
-    browser.local.failRemove = false;
-    const read = await refreshHistory(browser.tab("B"));
-    assert.deepEqual(read.kind === "ok" ? read.view.items.map((i) => i.jobId) : null, [id(2), id(1)]);
-    assert.equal(browser.local.map.has(LEGACY_HISTORY_STORAGE_KEY), false);
-  });
-
-  it("malformed older data never fails the page and is cleaned up", async () => {
+  it("malformed older data never fails the page", async () => {
     const browser = new Browser();
     browser.local.map.set(LEGACY_HISTORY_STORAGE_KEY, "{definitely not json");
     assert.deepEqual(await refreshHistory(browser.tab()), { kind: "ok", view: { items: [], residue: false } });
-    assert.equal(browser.local.map.has(LEGACY_HISTORY_STORAGE_KEY), false);
   });
 });
 

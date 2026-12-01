@@ -70,12 +70,14 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  *
  * Older builds. They read and write `videofetch:history` in localStorage (a
  * plain `HistoryItem[]`). Every change made here first imports that key (its
- * jobs whose fingerprints are not retired, within the limit) and, once the
- * change has committed, deletes the key if it still holds what was imported.
- * An older tab can therefore still write a job the person removed back into
- * that key (it knows nothing of this record); the next change or refresh in any
- * current tab drops it again, and the page offers to delete such left-over
- * details while they exist (`residue`).
+ * jobs that are neither listed nor retired, within the limit). The key itself
+ * is left alone — an older tab keeps its own list — until it holds details of a
+ * job that has left the list (removed, cleared or pushed out): then, once the
+ * change has committed, it is deleted if it still holds what the change read.
+ * An older tab can still write a job the person removed back into that key (it
+ * knows nothing of this record); the next change or refresh in any current tab
+ * drops it again and deletes the key, and the page offers to delete such
+ * left-over details while they exist (`residue`).
  *
  * Failures. IndexedDB missing, refusing to open, or failing a transaction means
  * the change did not happen and is reported as such; nothing falls back to a
@@ -85,10 +87,15 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  * record), or any key but `videofetch:history`.
  *
  * Not atomic: deleting the older builds' key is a compare-and-remove in
- * localStorage, which has no cross-tab transactions. An older tab's write that
- * lands within the browser's cross-tab propagation delay of the deletion can be
- * deleted before it is imported (that older tab's newest entry is then lost
- * from the list; nothing removed comes back).
+ * localStorage, which has no cross-tab transactions. It happens only when a
+ * job in that key has left the list, and an older tab's write that lands within
+ * the browser's cross-tab propagation delay of that deletion can be deleted
+ * before it is imported (that older tab's newest entry is then lost from the
+ * list; nothing removed comes back).
+ *
+ * "Done" means: no copy of the details is left in any storage this site can
+ * read. Where localStorage does not exist at all (it is disabled), there is no
+ * older copy any page of the site could read, write or check.
  */
 
 export const HISTORY_DB_NAME = "videofetch-history";
@@ -549,9 +556,10 @@ function readRecord(db: IDBDatabase): Promise<StoredHistory | null> {
 }
 
 /**
- * After a commit that imported the older builds' key: deletes it, but only if
- * it still holds exactly what was imported (an older tab may have written
- * since). "changed" asks for another import.
+ * After a commit whose record has retired a job the older builds' key still
+ * holds: deletes the key, but only if it still holds exactly what that
+ * transaction read (an older tab may have written since). "changed" asks for
+ * another import.
  */
 function removeImportedLegacy(storage: Storage | null, imported: string | null): "absent" | "removed" | "changed" | "failed" {
   if (storage === null || imported === null) return "absent";
@@ -640,6 +648,11 @@ async function change(env: HistoryEnvironment, mutation: HistoryMutation, verify
   let committed = first;
   let anyChange = first.changed;
   for (let round = 1; ; round += 1) {
+    // The older key is deleted only when it holds details of a job that has
+    // left the list (B01). Deleting it is not atomic across tabs, so it is
+    // not deleted otherwise: an older tab keeps its own list, and re-importing
+    // it is harmless (listed and retired jobs are skipped).
+    if (legacyResidue(committed.state, parseLegacyHistory(committed.legacyRaw)).length === 0) break;
     const cleanup = removeImportedLegacy(env.localStorage, committed.legacyRaw);
     if (cleanup === "removed") anyChange = true;
     if (cleanup !== "changed" || round >= MAX_IMPORT_ROUNDS) break;

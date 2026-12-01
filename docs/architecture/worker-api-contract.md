@@ -1191,8 +1191,9 @@ at the clear has no entry and is recorded when it ends.
 
 **What the page reports.**
 
-- *done*: committed, and no copy of the details is left in this browser's
-  history storage.
+- *done*: committed, and no copy of the details is left in any storage this
+  site can read (where localStorage does not exist at all, no page of the site
+  can read, write or check an older copy).
 - *incomplete*: committed (the entry has left the list and cannot be recorded
   again), but an older build's copy of its details (below) could not be
   deleted. The section then says "Details of some downloads removed from this
@@ -1200,6 +1201,8 @@ at the clear has no entry and is recorded when it ends.
   details"; a reload keeps saying so until they are deleted.
 - *failed*: the transaction did not commit, so nothing changed. A Remove keeps
   the entry (and a toast says so); the Clear dialog stays open with the reason.
+  Remove, Clear and "Delete leftover details" also fail, changing nothing, while
+  localStorage exists but refuses reads: an older copy could not be checked.
 
 **Fingerprints.** 64-bit FNV-1a of the job id, as 16 hex digits: an equality
 check, not a cryptographic hash and not anonymisation. Someone who already
@@ -1214,8 +1217,11 @@ then `EXPIRED` or `NOT_FOUND`, which is never recorded, and a job is retired
 only after it was recorded. Fingerprints are kept in two generations: a change
 made when the current generation is 24 hours old by this browser's clock
 makes it the earlier one and drops the one before. Each fingerprint is
-therefore kept for at least 24 hours of browser-clock time, then dropped. Each
-generation holds at most 5,000 (oldest out first), so storage stays bounded.
+therefore kept for at least 24 hours of browser-clock time, then dropped; one
+whose job's details an older build's copy still holds is kept as long as they
+are (so that copy can never list it again). A clock that went back restarts the
+count. Each generation holds at most 5,000 (oldest out first), so storage stays
+bounded.
 Only the browser's clock is read, and only against itself. A fingerprint can be
 dropped while it may still matter only if more than 5,000 entries leave this
 browser's list within about an hour, or the browser's clock jumps forward by
@@ -1227,12 +1233,17 @@ instances.
 **Older builds.** Builds before this one keep the history in
 `localStorage["videofetch:history"]` (`HistoryItem[]`). A change or refresh
 that finds that key imports its entries (except jobs already listed or
-retired) and, once committed, deletes the key if it still holds what was
-imported; if an older tab wrote it meanwhile, it is imported again (at most
-three rounds). An older build cannot honour removals: an older tab can write a
-removed job back into its key, and the next refresh or change in a current tab
-drops it and deletes it again. After the import an older build sees an empty
-history (for example after a rollback), and what it records is imported later.
+retired) and leaves the key alone, so an older tab keeps its own list. Once the
+key holds details of a job that has left the list (removed, cleared or pushed
+out), the change that committed it deletes the key, if it still holds what that
+change read; if an older tab wrote it meanwhile, it is imported again first (at
+most three rounds). That deletion is a compare-and-remove in localStorage, which
+has no cross-tab transactions: an older tab's write within the browser's
+cross-tab propagation delay of it can be lost (that tab's newest entry; nothing
+removed comes back). An older build cannot honour removals: an older tab can
+write a removed job back into its key, and the next refresh or change in a
+current tab drops it and deletes the key again. After a rollback, an older build
+sees its key as this build last left it, and what it records is imported later.
 The `videofetch:history-removed:v1` and `-evicted:v1` keys of this change's
 first, never-released revision are not read.
 

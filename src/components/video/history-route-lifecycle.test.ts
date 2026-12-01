@@ -1420,9 +1420,10 @@ describe("other tabs", () => {
     browserLocal.setItem(LEGACY_HISTORY_STORAGE_KEY, JSON.stringify([entryFor(Z), entryFor(X), entryFor(Y)]));
     await storageEventFromAnotherTab(LEGACY_HISTORY_STORAGE_KEY);
     assert.deepEqual(new Set(shownHistory(page)), new Set(["Title a1", "Title b2", "Title c3"]));
-    assert.equal(browserLocal.getItem(LEGACY_HISTORY_STORAGE_KEY), null, "imported, then deleted");
+    assert.notEqual(browserLocal.getItem(LEGACY_HISTORY_STORAGE_KEY), null, "imported; the older tab keeps its own list");
 
     await click(page, removeButton(page, "Title a1"));
+    assert.equal(browserLocal.getItem(LEGACY_HISTORY_STORAGE_KEY), null, "a job in it left the list: its copy is deleted");
     // The older tab still has X in its own copy and writes it back.
     browserLocal.setItem(LEGACY_HISTORY_STORAGE_KEY, JSON.stringify([entryFor(X), entryFor(Z), entryFor(Y)]));
     await storageEventFromAnotherTab(LEGACY_HISTORY_STORAGE_KEY);

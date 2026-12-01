@@ -160,9 +160,16 @@ export class FakeIndexedDB {
     values.set(key, structuredClone(value));
   }
 
-  /** The browser closing every connection (site data cleared, storage failure): their `close` events fire. */
+  /** The browser closing every connection (site data cleared, storage failure): unfinished transactions abort, `close` fires. */
   closeAllConnections(): void {
-    for (const connection of [...this.connections]) connection.forceClose();
+    for (const connection of [...this.connections]) {
+      for (const tx of this.unfinished()) if (tx.connection === connection) tx.abortWith(domError("AbortError", "the connection was closed"));
+      connection.forceClose();
+    }
+  }
+
+  private unfinished(): FakeTransaction[] {
+    return [...this.waiting, ...(this.running ? [this.running] : [])];
   }
 
   /** A newer build asking to upgrade the database: every open connection gets `versionchange`. */
@@ -173,7 +180,7 @@ export class FakeIndexedDB {
   /** A tab going away: its connections close and its transactions that have not committed abort. */
   closeTab(factory: IDBFactory): void {
     const tab = (factory as unknown as FakeFactory).name;
-    for (const tx of [...this.waiting, ...(this.running ? [this.running] : [])]) {
+    for (const tx of this.unfinished()) {
       if (tx.connection.tab === tab) tx.abortWith(domError("AbortError", "the tab was closed"));
     }
     for (const connection of [...this.connections]) if (connection.tab === tab) connection.close();
