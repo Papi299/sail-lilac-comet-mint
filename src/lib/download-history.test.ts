@@ -456,6 +456,17 @@ describe("B01: a change is reported done only when the details are gone", () => 
     assert.equal(removed.kind, "incomplete");
     assert.equal(removed.kind === "incomplete" && removed.view.residue, true, "the retry stays offered until a read can tell");
     assert.deepEqual(browser.listed(), [id(2)]);
+    for (const run of [() => clearHistory([], browser.tab()), () => deleteHistoryResidue(browser.tab())]) {
+      browser.local.failGet = false;
+      browser.idb.hooks.commit = () => {
+        browser.local.failGet = true;
+        return null;
+      };
+      const outcome = await run();
+      browser.idb.hooks.commit = undefined;
+      assert.equal(outcome.kind, "incomplete", "Clear and Delete leftover details: unchecked is never done");
+      assert.equal(outcome.kind === "incomplete" && outcome.view.residue, true);
+    }
   });
 
   it("without localStorage there is no older copy to check: changes commit and report done", async () => {

@@ -1226,11 +1226,12 @@ longer. Each generation holds at most 5,000 (oldest out first), so storage stays
 bounded.
 Only the browser's clock is read, and only against itself. A fingerprint can be
 dropped while it may still matter only if more than 5,000 entries leave this
-browser's list within about an hour, or the browser's clock jumps forward by
-24 hours or more twice within that hour. For scale: the control plane accepts
-at most `max(8, floor(RATE_LIMIT / 2))` new jobs a minute (10 at the default)
-per instance; that limit is process-local, so it scales with the number of
-instances.
+browser's list within about an hour, or the browser's clock jumps forward by 24
+hours or more within that hour (one jump is enough when a rotation has just
+moved the fingerprint into the earlier generation). For scale: the control
+plane accepts at most `max(8, floor(RATE_LIMIT / 2))` new jobs a minute (10 at
+the default) per instance; that limit is process-local, so it scales with the
+number of instances.
 
 **Older builds.** Builds before this one keep the history in
 `localStorage["videofetch:history"]` (`HistoryItem[]`). A change or refresh

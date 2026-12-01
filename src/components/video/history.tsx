@@ -97,6 +97,8 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
   const heading = useRef<HTMLHeadingElement>(null);
   const clearTrigger = useRef<HTMLButtonElement>(null);
   const focusIntent = useRef<FocusIntent | null>(null);
+  /** Bumped when an intent is set after an await, so it is settled at the next render, never by a later unrelated one. */
+  const [focusTick, setFocusTick] = useState(0);
   /** Changes already asked for and not yet answered: a second press waits for the first. */
   const pendingRemovals = useRef(new Set<string>());
   const clearPending = useRef(false);
@@ -134,7 +136,14 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
     const next = nextFocusIndex(intent.index, items.length);
     if (next === null) emptyLine.current?.focus();
     else removeButtons.current[next]?.focus();
-  }, [items, residue]);
+  }, [items, residue, focusTick]);
+
+  /** An intent set after an await: never replaces a keyboard removal still waiting, and is settled at the next render. */
+  function focusSectionAfter(from: HTMLElement | null) {
+    if (focusIntent.current?.kind === "row") return;
+    focusIntent.current = { kind: "section", from };
+    setFocusTick((tick) => tick + 1);
+  }
 
   if (!shown && items.length === 0 && !residue) return null;
 
@@ -186,7 +195,7 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
         // Cancelled while it ran: focus went back to "Clear history", which
         // the emptied list no longer has. Only from there (or from nowhere)
         // is it moved — never from where the person has put it since.
-        focusIntent.current = { kind: "section", from: clearTrigger.current };
+        focusSectionAfter(clearTrigger.current);
       }
     } finally {
       clearPending.current = false;
@@ -204,7 +213,7 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
       const kind = await onDeleteResidue();
       if (kind !== "done") return; // the page says why; the notice stays
       announce(HISTORY_RESIDUE_DELETED_STATUS);
-      if (hadFocus) focusIntent.current = { kind: "section", from: button };
+      if (hadFocus) focusSectionAfter(button);
     } finally {
       residuePending.current = false;
     }

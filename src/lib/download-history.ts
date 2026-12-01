@@ -67,8 +67,9 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  * longer); nothing rotates while the older builds' key cannot be read. A
  * fingerprint can be dropped while it may still matter only if more than
  * RETIRED_GENERATION_LIMIT entries leave this browser's list within that hour,
- * or the browser clock jumps forward by 24 hours or more twice within it (the
- * design record derives both conditions from the code's limits).
+ * or the browser clock jumps forward by 24 hours or more within it (one jump is
+ * enough when a rotation has just moved the fingerprint into the earlier
+ * generation; the design record derives both conditions from the code's limits).
  *
  * Older builds. They read and write `videofetch:history` in localStorage (a
  * plain `HistoryItem[]`). Every change made here first imports that key (its
