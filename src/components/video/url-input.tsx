@@ -31,11 +31,17 @@ export function UrlInput({ value, onChange, onSubmit, loading, disabled }: Props
   const [focused, setFocused] = useState(false);
   const [status, setStatus] = useState<{ text: string; id: number } | null>(null);
   const statuses = useRef(0);
-  const sampleButton = useRef<HTMLButtonElement>(null);
+  const helpText = useRef<HTMLParagraphElement>(null);
 
   useEffect(() => {
     setRecent(loadRecentUrls());
   }, []);
+
+  // A field that becomes disabled (a submit, a running download) may lose
+  // focus without a blur event (Chromium): close the recent list with it.
+  useEffect(() => {
+    if (loading || disabled) setFocused(false);
+  }, [loading, disabled]);
 
   // A live region announces DOM changes: each message is a new node (its own
   // key), so the same words said twice are announced twice; it is emptied a
@@ -54,8 +60,10 @@ export function UrlInput({ value, onChange, onSubmit, loading, disabled }: Props
     statuses.current += 1;
     setStatus({ text: cleared ? RECENT_LINKS_CLEARED_STATUS : RECENT_LINKS_CLEAR_FAILED, id: statuses.current });
     if (!cleared) setError(RECENT_LINKS_CLEAR_FAILED);
-    // The control disappears with the list; keyboard focus stays in this row.
-    if (cleared && hadFocus) sampleButton.current?.focus();
+    // The control disappears with the list. Keyboard focus stays in this row,
+    // on its text — never on a control that starts work, so a second or held
+    // Enter does nothing.
+    if (cleared && hadFocus) helpText.current?.focus();
   }
 
   const detected = useMemo(() => {
@@ -159,7 +167,7 @@ export function UrlInput({ value, onChange, onSubmit, loading, disabled }: Props
         </div>
       </div>
       <div className="flex min-h-6 flex-wrap items-center justify-between gap-2 px-1">
-        <p className="text-sm text-muted-foreground">
+        <p ref={helpText} tabIndex={-1} className="text-sm text-muted-foreground outline-none">
           {error ? (
             <span className="text-destructive">{error}</span>
           ) : detected ? (
@@ -179,10 +187,15 @@ export function UrlInput({ value, onChange, onSubmit, loading, disabled }: Props
               {CLEAR_RECENT_LINKS_LABEL}
             </button>
           ) : null}
+          {/* Like the field and Analyze: not while an analysis or a download
+              runs, which a new analysis would take this page away from. */}
           <button
-            ref={sampleButton}
             type="button"
-            className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+            className="text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline disabled:pointer-events-none disabled:opacity-50"
+            disabled={loading || disabled}
+            onKeyDown={(e) => {
+              if (e.repeat && (e.key === "Enter" || e.key === " ")) e.preventDefault();
+            }}
             onClick={() => {
               onChange(SAMPLE_VIDEO_URL);
               setError(null);

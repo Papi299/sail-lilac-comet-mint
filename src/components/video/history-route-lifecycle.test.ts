@@ -1138,4 +1138,21 @@ describe("recent links", () => {
     const page = await loadPage();
     assert.equal(buttonByText(page, "Clear recent links"), null);
   });
+
+  it("'Try a sample clip' is unavailable while a download runs: pressing it changes nothing", async () => {
+    tabSession.setItem(RECENT_URLS_STORAGE_KEY, JSON.stringify(["https://www.example.com/a"]));
+    rememberJob(RUNNING);
+    answers(RUNNING, "downloading");
+    const page = await loadPage();
+    await waitFor(() => page.text().includes("Title d4"), "the running job");
+    const sample = buttonByText(page, "Try a sample clip");
+    assert.ok(sample, "the sample link");
+    assert.equal(sample.getAttribute("disabled"), "", "disabled, like the field and Analyze");
+    await click(page, sample);
+    await settle(20);
+    assert.ok(page.text().includes("Title d4"), "the running download is still shown");
+    assert.equal(tabSession.getItem(ACTIVE_JOB_STORAGE_KEY), JSON.stringify({ v: 1, jobId: RUNNING }));
+    assert.ok(!network.requests.some((r) => r.includes("/api/analyze")), "no analysis was started");
+    assert.equal(tabSession.getItem(RECENT_URLS_STORAGE_KEY), JSON.stringify(["https://www.example.com/a"]), "no link remembered");
+  });
 });

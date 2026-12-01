@@ -64,8 +64,6 @@ export function DownloadHistory({ items, onRemove, onClear }: Props) {
   const emptyLine = useRef<HTMLParagraphElement>(null);
   /** The removed row's index while focus should follow a keyboard removal. */
   const focusAfterRemoval = useRef<number | null>(null);
-  /** Set by a stored clear, so focus can move to the emptied list once the dialog closes. */
-  const clearedHere = useRef(false);
 
   // Derived from the props of this and earlier renders (React's documented
   // pattern for remembering a previous value without an effect).
@@ -109,9 +107,7 @@ export function DownloadHistory({ items, onRemove, onClear }: Props) {
   }
 
   function confirmClear() {
-    const stored = onClear();
-    clearedHere.current = stored;
-    if (stored) announce(HISTORY_CLEARED_STATUS);
+    if (onClear()) announce(HISTORY_CLEARED_STATUS);
   }
 
   return (
@@ -168,6 +164,12 @@ export function DownloadHistory({ items, onRemove, onClear }: Props) {
                     // entry (which receives focus) is never removed by it.
                     if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
                   }}
+                  onMouseDown={(event) => {
+                    // The second press of a double-click lands on the entry
+                    // that moved under the pointer: it must not even focus it
+                    // (a later Space would remove it).
+                    if (event.detail > 1) event.preventDefault();
+                  }}
                   onClick={(event) => {
                     // The second click of a double-click would land on the
                     // entry that moved under the pointer. A click the keyboard
@@ -192,13 +194,13 @@ export function DownloadHistory({ items, onRemove, onClear }: Props) {
       </section>
       <AlertDialogContent
         onCloseAutoFocus={(event) => {
-          // After a stored clear the trigger is gone; focus the emptied list
-          // instead. Otherwise Radix returns focus to "Clear history".
-          if (clearedHere.current && emptyLine.current) {
+          // Once the list is empty — cleared here, or emptied by another tab
+          // while the dialog was open — "Clear history" is gone: focus the
+          // emptied list instead. Otherwise Radix returns focus to it.
+          if (emptyLine.current) {
             event.preventDefault();
             emptyLine.current.focus();
           }
-          clearedHere.current = false;
         }}
       >
         <AlertDialogHeader>
