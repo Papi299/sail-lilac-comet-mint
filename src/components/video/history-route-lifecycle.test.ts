@@ -425,11 +425,20 @@ const isInside = (node: FakeNode | null, root: FakeNode): boolean => {
 };
 fakeDocument.activeElement = fakeDocument.body;
 const detach = FakeNode.prototype.removeChild;
+/** When true, removing the focused element fires `focusout` (no related target) as it goes, as Chromium does. */
+let focusoutOnRemoval = false;
 FakeNode.prototype.removeChild = function (this: FakeNode, child: FakeNode): FakeNode {
+  const losing = isInside(fakeDocument.activeElement, child) ? fakeDocument.activeElement : null;
+  if (losing && focusoutOnRemoval) toDocument("focusout", losing, null);
   const removed = detach.call(this, child);
-  if (isInside(fakeDocument.activeElement, child)) fakeDocument.activeElement = fakeDocument.body;
+  if (losing) fakeDocument.activeElement = fakeDocument.body;
   return removed;
 };
+/** The window loses focus to another app: `focusout` with no related target, and the active element stays. */
+function switchToAnotherApp(): void {
+  const active = fakeDocument.activeElement;
+  if (active && active !== fakeDocument.body) toDocument("focusout", active, null);
+}
 // Also modelled (reviews 3 and 4): `isConnected`; the `focusout` (on the element left) and `focusin` (on the element
 // focused) a browser fires when focus moves to another element; and the `focusout` with no related target that blur()
 // — a click on the page's background — fires. They are delivered to the document's own listeners (the history section
@@ -938,6 +947,7 @@ afterEach(async () => {
   mounted.clear();
   fakeDocument.body.childNodes.length = 0;
   fakeDocument.activeElement = fakeDocument.body;
+  focusoutOnRemoval = false;
   network.reset();
   tabSession.reset();
   tabSession.failRemove = false;
@@ -1562,6 +1572,70 @@ describe("focus when answers arrive in any order (review 3)", () => {
     assert.notEqual(buttonByText(page, "Clear history"), first);
     await section.held.clear[0].release("done");
     assert.equal(activeLabel(), HISTORY_HEADING);
+  });
+
+  it("a keyboard 'Delete leftover details' that waits, then a click on the page's background: focus stays on the page (review 5)", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B], residue: true });
+    const page = await mountSection(section.Host);
+    await keyPress(page, buttonByText(page, HISTORY_RESIDUE_ACTION)!);
+    buttonByText(page, HISTORY_RESIDUE_ACTION)!.blur();
+    await section.held.residue[0].release("done", { items: [A, B], residue: false });
+    assert.equal(activeLabel(), "BODY", "not moved to the heading");
+  });
+
+  it("a cancelled clear, then a click on the page's background, then the answer empties the list: focus stays on the page (review 5)", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B], residue: false });
+    const page = await mountSection(section.Host);
+    const trigger = await cancelWhileClearing(page);
+    trigger.blur();
+    await section.held.clear[0].release("done", { items: [], residue: false });
+    assert.equal(activeLabel(), "BODY", "not moved to the emptied list");
+  });
+
+  it("a cancelled clear and a waiting keyboard removal, then a background click: neither answer takes focus (review 5)", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B], residue: false });
+    const page = await mountSection(section.Host);
+    await cancelWhileClearing(page);
+    await keyPress(page, removeButton(page, "Title a1"));
+    removeButton(page, "Title a1").blur();
+    await section.held.clear[0].release("done", { items: [], residue: false }); // the clear commits first, as the store orders it
+    assert.equal(activeLabel(), "BODY");
+    await section.held.remove.get(X)!.release("done", { items: [], residue: false });
+    assert.equal(activeLabel(), "BODY");
+  });
+
+  it("after a click on the page's background, focus taken back to a control makes keyboard removals move it again (review 5)", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B, C], residue: false });
+    const page = await mountSection(section.Host);
+    removeButton(page, "Title b2").focus();
+    removeButton(page, "Title b2").blur(); // focus put on the page
+    await keyPress(page, removeButton(page, "Title a1")); // and taken back by the keyboard
+    const next = removeLabelOf(page, "Title b2");
+    await section.held.remove.get(X)!.release("done", { items: [B, C], residue: false });
+    assert.equal(activeLabel(), next);
+  });
+
+  it("switching to another app while a keyboard removal waits is not moving focus away (review 5)", async () => {
+    const section = sectionWithHeldAnswers({ items: [A, B, C], residue: false });
+    const page = await mountSection(section.Host);
+    await keyPress(page, removeButton(page, "Title a1"));
+    switchToAnotherApp();
+    const next = removeLabelOf(page, "Title b2");
+    await section.held.remove.get(X)!.release("done", { items: [B, C], residue: false });
+    assert.equal(activeLabel(), next, "back in the window, focus is on the next entry's Remove");
+  });
+
+  it("a browser that fires focusout as the focused control is removed: a keyboard removal still moves focus on (review 5)", async () => {
+    focusoutOnRemoval = true;
+    const section = sectionWithHeldAnswers({ items: [A, B, C], residue: false });
+    const page = await mountSection(section.Host);
+    await keyPress(page, removeButton(page, "Title a1"));
+    const next = removeLabelOf(page, "Title b2");
+    await section.held.remove.get(X)!.release("done", { items: [B, C], residue: false });
+    assert.equal(activeLabel(), next);
+    await keyPress(page, removeButton(page, "Title c3")); // the last in the list: focus moves to the entry before it
+    await section.held.remove.get(Z)!.release("done", { items: [B], residue: false });
+    assert.equal(activeLabel(), removeLabelOf(page, "Title b2"));
   });
 
   it("a held Enter makes one attempt: 'Delete leftover details' and Remove ignore its repeats", async () => {

@@ -70,14 +70,14 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  * whose details it holds would need its fingerprint): fingerprints then leave
  * by that count only. A fingerprint can therefore be dropped while it may still
  * matter only if RETIRED_GENERATION_LIMIT or more other fingerprints are placed
- * after it within that hour (retired; or kept by a rotation because an older
- * build's copy still holds their details), or two changes made within that hour
- * read browser times 24 hours or more apart — the clock gaining more than 23
- * hours on real time within the hour, in one jump or several (correcting a
- * clock that was behind counts). The design record derives both conditions from
- * the code. The count limit also applies to a job whose details an older
- * build's copy still holds: pushed out, it can be imported from that copy
- * again.
+ * after it within that hour (retired; or kept, by a rotation or by a merge
+ * after the clock went back, because an older build's copy still holds their
+ * details), or two changes made within that hour read browser times 24 hours or
+ * more apart — the clock gaining more than 23 hours on real time within the
+ * hour, in one jump or several (correcting a clock that was behind counts). The
+ * design record derives both conditions from the code. The count limit also
+ * applies to a job whose details an older build's copy still holds: pushed out,
+ * it can be imported from that copy again.
  *
  * Older builds. They read and write `videofetch:history` in localStorage (a
  * plain `HistoryItem[]`). Every change made here first imports that key (its
@@ -516,7 +516,15 @@ function readLegacy(storage: Storage | null): { raw: string | null; readable: bo
   }
 }
 
-type Committed = { state: StoredHistory; changed: boolean; decision: RecordDecision | null; legacyRaw: string | null };
+type Committed = {
+  state: StoredHistory;
+  changed: boolean;
+  decision: RecordDecision | null;
+  /** The older builds' key as the transaction read it (null: absent, or not read). */
+  legacyRaw: string | null;
+  /** Whether the transaction could read that key. */
+  legacyRead: boolean;
+};
 
 /**
  * Runs `mutation` as ONE readwrite transaction: read the record and the older
@@ -563,7 +571,13 @@ function transact(
         // Unread (refused, or no localStorage at all): nothing is imported and no fingerprint rotates away.
         const result = applyHistoryMutation(state, legacy.readable ? parseLegacyHistory(legacy.raw) : null, mutation, env.now());
         if (result.changed) store.put(serializeStoredHistory(result.next), HISTORY_RECORD_KEY);
-        committed = { state: result.next, changed: result.changed, decision: result.decision, legacyRaw: legacy.raw };
+        committed = {
+          state: result.next,
+          changed: result.changed,
+          decision: result.decision,
+          legacyRaw: legacy.raw,
+          legacyRead: legacy.readable,
+        };
       };
     } catch {
       try {
@@ -594,9 +608,9 @@ type Cleanup =
   | { result: "absent" | "removed" }
   /** It holds something other than what the transaction read: another import is needed. */
   | { result: "changed"; seen: string }
-  /** It still holds details: deleting it threw, or it was read back unchanged. */
+  /** Read back non-null: deleting it threw, or it holds a value again (possibly another tab's newer write). */
   | { result: "kept"; seen: string }
-  /** No read succeeded: the first one was refused (nothing deleted), or deleting it returned but reading it back was refused. */
+  /** The first read was refused (nothing was deleted); or it was deleted, but no read after the deletion succeeded. */
   | { result: "unread" | "unverified" };
 
 /**
@@ -684,9 +698,13 @@ function notifyOtherTabs(env: HistoryEnvironment): void {
 
 /** What is known about the older builds' key once a change is over. */
 type LegacyAfter = {
-  /** Its entries, from the last read of it that succeeded after the commit. */
+  /** Its entries, as the last read that tells what it holds now found them (see legacyAfter). */
   legacyLeft: HistoryItem[];
-  /** False when no read of it succeeded after the commit. */
+  /**
+   * False when what it holds now is not known: no read of it succeeded after
+   * the commit, or none after a deletion that returned. True where
+   * localStorage does not exist (no page of the site can hold an older copy).
+   */
   legacyChecked: boolean;
   /**
    * Unchecked, but the transaction itself read details of jobs that have left
@@ -749,7 +767,8 @@ async function change(env: HistoryEnvironment, mutation: HistoryMutation, verify
     const again = await transact(db, env, { kind: "sync" });
     if (again === null) break;
     committed = { ...again, decision: first.decision };
-    cleanup = null;
+    // A round that could not read the key imported nothing: the clean-up's read stays the latest one.
+    if (again.legacyRead) cleanup = null;
     anyChange ||= again.changed;
   }
   if (anyChange) notifyOtherTabs(env);

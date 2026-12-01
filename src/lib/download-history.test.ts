@@ -354,6 +354,24 @@ describe("transitions (pure)", () => {
     }
   });
 
+  it("fingerprints a merge keeps for an older copy also count as placed after the ones it moves on (review 5)", () => {
+    const MIN = 60 * 1000;
+    for (const withHeldCopy of [false, true]) {
+      const legacy = withHeldCopy ? [entry(300)] : []; // L, whose details an older copy holds (or not)
+      const since = T0 - RETIRED_GENERATION_MS + MIN;
+      let s = apply(EMPTY_HISTORY, { kind: "remove", jobId: id(300) }, legacy, since).next; // L, in a generation begun then
+      s = apply(s, { kind: "remove", jobId: id(1) }, legacy, T0).next; // F
+      s = apply(s, { kind: "sync" }, legacy, T0 + MIN).next; // a rotation: the earlier generation is [F, L]
+      assert.deepEqual(s.retiredEarlier, [historyJobKey(id(1)), historyJobKey(id(300))]);
+      const shown = Array.from({ length: RETIRED_GENERATION_LIMIT - 1 }, (_, i) => id(10_000 + i));
+      s = apply(s, { kind: "clear", shownJobIds: shown }, legacy, T0 + 2 * MIN).next;
+      s = apply(s, { kind: "sync" }, legacy, T0 - 30 * MIN).next; // the clock goes back: a merge
+      // 4,999 retired after F; with the older copy, the merge keeps L too, placed after F: 5,000, and F goes.
+      assert.equal(isRetired(s, id(1)), !withHeldCopy, withHeldCopy ? "F goes: L was placed after it" : "F stays: 4,999 placed after it");
+      if (withHeldCopy) assert.ok(isRetired(s, id(300)), "L is kept for the older copy");
+    }
+  });
+
   it("the count limit applies to a job whose details an older copy holds: pushed out, that copy lists it again (review 4)", () => {
     let s = apply(state([entry(1)]), { kind: "remove", jobId: id(1) }, [entry(1)]).next;
     assert.ok(isRetired(s, id(1)));
@@ -668,6 +686,71 @@ describe("B01: a change is reported done only when the details are gone", () => 
     browser.local.failGet = false;
     assert.equal(deleted.kind, "incomplete", "a deletion that cannot be read back is never 'done'");
     assert.equal(deleted.kind === "incomplete" && deleted.view.residue, true);
+  });
+
+  it("a second import round that cannot read the key keeps what the first clean-up read: left over, not unknown (review 5)", async () => {
+    for (const via of ["record", "refresh"] as const) {
+      const browser = new Browser();
+      // Seven listed: the record pushes the older copy's entry out; eight: the import itself does.
+      const listed = via === "record" ? [11, 12, 13, 14, 15, 16, 17] : [11, 12, 13, 14, 15, 16, 17, 18];
+      browser.seed(state(listed.map((n) => entry(n))));
+      browser.seedLegacy([entry(1)]);
+      let commits = 0;
+      browser.idb.hooks.commit = () => {
+        commits += 1;
+        if (commits === 1) {
+          browser.seedLegacy([entry(30), entry(1)]); // an older tab writes meanwhile: the clean-up sees it changed
+          browser.local.readsLeft = 1; // the clean-up's read succeeds; from the second round on, reads are refused
+        }
+        return null;
+      };
+      const view =
+        via === "record"
+          ? await recordFinishedJob(job(20), null, 1_700_000_000_000 + 20, browser.tab()).then((r) => (r.kind === "failed" ? null : r.view))
+          : await refreshHistory(browser.tab()).then((r) => (r.kind === "ok" ? r.view : null));
+      browser.idb.hooks.commit = undefined;
+      browser.local.readsLeft = null;
+      browser.local.failGet = false;
+      assert.ok(commits >= 2, `${via}: a second round ran`);
+      assert.ok(isRetired(browser.state(), id(1)));
+      assert.ok(browser.local.map.get(LEGACY_HISTORY_STORAGE_KEY)?.includes('"Clip 1"'), `${via}: its details are still stored`);
+      assert.equal(view?.residue, true, `${via}: the clean-up read them after the commit, and nothing deleted them`);
+    }
+  });
+
+  it("a clean-up whose deletion throws, then a refused final read: incomplete, from what the clean-up read (review 5)", async () => {
+    const browser = new Browser();
+    browser.seedLegacy([entry(1), entry(2)]);
+    browser.local.failRemove = true;
+    assert.equal((await removeHistoryItem(id(1), browser.tab())).kind, "incomplete");
+    browser.local.readsLeft = 2; // the transaction's read and the clean-up's read; the final read is refused
+    const deleted = await deleteHistoryResidue(browser.tab());
+    browser.local.readsLeft = null;
+    browser.local.failGet = false;
+    browser.local.failRemove = false;
+    assert.equal(deleted.kind, "incomplete", "never 'done' while the details are there");
+    assert.equal(deleted.kind === "incomplete" && deleted.view.residue, true);
+    assert.ok(browser.local.map.get(LEGACY_HISTORY_STORAGE_KEY)?.includes('"Clip 1"'));
+  });
+
+  it("a clean-up that reads back a newer value without removed jobs' details: done, from that read (review 5)", async () => {
+    const browser = new Browser();
+    browser.seedLegacy([entry(1), entry(2)]);
+    browser.local.failRemove = true;
+    assert.equal((await removeHistoryItem(id(1), browser.tab())).kind, "incomplete");
+    browser.local.failRemove = false;
+    const local = browser.local as unknown as { removeItem: (key: string) => void };
+    local.removeItem = (key: string) => {
+      LoggedLocalStorage.prototype.removeItem.call(browser.local, key);
+      browser.local.map.set(key, JSON.stringify([entry(30)])); // an older tab writes again before the read-back
+    };
+    browser.local.readsLeft = 3; // the transaction's read, the clean-up's read and its read-back; the final read is refused
+    const deleted = await deleteHistoryResidue(browser.tab());
+    delete (browser.local as unknown as { removeItem?: unknown }).removeItem;
+    browser.local.readsLeft = null;
+    browser.local.failGet = false;
+    assert.deepEqual(deleted.kind === "done" ? deleted.view.residue : deleted, false, "the read-back holds no removed job's details");
+    assertDetailsGone(browser, 1);
   });
 
   it("without localStorage there is no older copy to check: changes commit and report done", async () => {

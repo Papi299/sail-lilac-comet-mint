@@ -1231,8 +1231,9 @@ exist: fingerprints then leave by the count only. Each generation holds at most
 5,000 (oldest out first), so storage stays bounded.
 Only the browser's clock is read, and only against itself. A fingerprint can be
 dropped while it may still matter only if 5,000 or more other fingerprints are
-placed after it within that hour (retired; or kept by a rotation because an older
-build's copy still holds their details), or two changes made within that hour
+placed after it within that hour (retired; or kept, by a rotation or by a merge
+after the clock went back, because an older build's copy still holds their
+details), or two changes made within that hour
 read browser times 24 hours or more apart: the clock gaining more than 23 hours
 on real time within the hour, in one jump or several (correcting a clock that
 was behind counts). For scale: the control plane accepts at most

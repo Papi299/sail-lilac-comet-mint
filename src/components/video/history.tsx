@@ -80,11 +80,16 @@ type Props = {
   onDeleteResidue: () => Promise<HistoryChangeKind>;
 };
 
-/** Focus may move only if the person has not moved it themselves since. */
-function focusIsFree(from: HTMLElement | null): boolean {
+/**
+ * Focus may move only if the person has not moved it themselves since: it is
+ * on the control the change started from, or it was lost with a control that
+ * went away — not put on the page itself by a click on its background
+ * (`parkedOnPage`).
+ */
+function focusIsFree(from: HTMLElement | null, parkedOnPage: boolean): boolean {
   if (typeof document === "undefined") return false;
   const active = document.activeElement;
-  return active === null || active === document.body || active === from;
+  return active === from || ((active === null || active === document.body) && !parkedOnPage);
 }
 
 export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteResidue }: Props) {
@@ -101,6 +106,8 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
   const heading = useRef<HTMLHeadingElement>(null);
   const clearTrigger = useRef<HTMLButtonElement>(null);
   const focusIntent = useRef<FocusIntent | null>(null);
+  /** Focus was put on the page itself (a click on its background) and has not moved since. */
+  const parkedOnPage = useRef(false);
   /** Bumped when an intent is set after an await, so it is settled at the next render, never by a later unrelated one. */
   const [focusTick, setFocusTick] = useState(0);
   /** Changes already asked for and not yet answered: a second press waits for the first. */
@@ -135,7 +142,7 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
     if (intent.away) return;
     // The control the person used is still on the page: focus stays with it.
     if (intent.kind === "section" && intent.from?.isConnected) return;
-    if (!focusIsFree(intent.from)) return;
+    if (!focusIsFree(intent.from, parkedOnPage.current)) return;
     if (intent.kind === "section") {
       (emptyLine.current ?? heading.current)?.focus();
       return;
@@ -148,20 +155,26 @@ export function DownloadHistory({ items, residue, onRemove, onClear, onDeleteRes
   // While focus is away from the control a waiting move started from — on
   // another element, or on the page itself after a click on its background —
   // that move is not made: an answer that arrives later never takes focus
-  // back. Focus returning to the control resumes it. Focus lost because the
-  // control was removed is not "away" (a removed control is disconnected, and
-  // browsers fire no `focusin` for it), so that case is left to `focusIsFree`.
+  // back. Focus returning to the control resumes it. A click on the page's
+  // background also marks focus as put there (`parkedOnPage`), so a move set up
+  // after it (once an answer arrives) leaves it there too. Focus lost because
+  // its control was removed is neither: the control is out of the page once the
+  // event is over (some browsers fire `focusout` as it goes), and a window that
+  // loses focus to another app keeps its active element.
   useEffect(() => {
     const onFocusIn = (event: FocusEvent) => {
+      parkedOnPage.current = false;
       const intent = focusIntent.current;
       if (intent !== null) intent.away = event.target !== intent.from;
     };
     const onFocusOut = (event: FocusEvent) => {
+      if (event.relatedTarget !== null) return;
+      const left = event.target as HTMLElement | null;
       const intent = focusIntent.current;
-      if (intent === null || event.target !== intent.from || event.relatedTarget !== null) return;
-      // Checked once the event is over: a control that was removed is not in the page by then.
       queueMicrotask(() => {
-        if (focusIntent.current === intent && intent.from?.isConnected && document.activeElement !== intent.from) intent.away = true;
+        if (!left?.isConnected || document.activeElement !== document.body) return;
+        parkedOnPage.current = true;
+        if (intent !== null && focusIntent.current === intent && left === intent.from) intent.away = true;
       });
     };
     document.addEventListener("focusin", onFocusIn, true);
