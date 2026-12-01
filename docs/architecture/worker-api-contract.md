@@ -1192,11 +1192,13 @@ at the clear has no entry and is recorded when it ends.
 
 **What the page reports.**
 
-- *done*: committed, and no copy of the details is left in any storage this
-  site can read — for Remove, that job's (the notice can stay for other jobs');
+- *done*: committed, and a read after the commit found no copy of the details
+  in the history's storage this site can read (the record and the older builds'
+  key, below) — for Remove, that job's (the notice can stay for other jobs');
   for Clear and "Delete leftover details", those of every job that has left the
   list (where localStorage does not exist at all, no page of the site can read,
-  write or check an older copy).
+  write or check an older copy). The tab's reattachment record is not touched
+  (above).
 - *incomplete*: committed (the entry has left the list and is not recorded
   again while its fingerprint is kept), but an older build's copy of its
   details (below) could not be
@@ -1215,8 +1217,10 @@ holds a job id can test whether it is listed, and the lists' length shows how
 many entries have left. Unlike the id, a fingerprint cannot be used to ask the
 Worker about the job. A job whose fingerprint is kept is never recorded again.
 
-**How long fingerprints are kept.** A fingerprint matters only while a tab can
-still be told that its job ended: the Worker answers a finished job's status
+**How long fingerprints are kept.** A fingerprint matters while a tab can
+still be told that its job ended, and while an older build's copy still holds
+its job's details (it keeps that copy from listing the job again). The first
+lasts about an hour at most: the Worker answers a finished job's status
 for at most `FILE_EXPIRATION_MINUTES` (at most 55 minutes) after it ended,
 then `EXPIRED` or `NOT_FOUND`, which is never recorded, and a job is retired
 only after it was recorded. Fingerprints are kept in two generations: a change
@@ -1233,9 +1237,9 @@ one that starts then, which drops nothing (beyond the count below). Nothing
 rotates while the older key cannot be read, or where localStorage does not
 exist: fingerprints then leave by the count only. Each generation holds at most
 5,000 (oldest out first), so storage stays bounded.
-Only the browser's clock is read, and only against itself. A fingerprint can be
-dropped while it may still matter only if 5,000 or more other fingerprints are
-placed after it within that hour (retired; or kept, by a rotation or by a merge
+Only the browser's clock is read, and only against itself. Within the hour
+after a job was retired, its fingerprint can be dropped only if 5,000 or more
+other fingerprints are placed after it (retired; or kept, by a rotation or by a merge
 after the clock went back, because an older build's copy still holds their
 details), or two changes made within that hour
 read browser times 24 hours or more apart: the clock gaining more than 23 hours
@@ -1302,6 +1306,8 @@ nothing selected: the list's placeholder, "Estimated size: unavailable" and
 Download disabled. It is never sent hidden, and never replaced by another
 option; switching back shows it again. What the selector shows is what the
 request sends. One exception keeps the earlier behaviour: when the list on
-screen has no options at all (an analysis with formats but no presets, such as
-a direct media file, in Simple mode), the choice is kept as before — the first
-format, shown in the Format box and the estimate, and sent.
+screen has no options at all (in Simple mode, an analysis that reported formats
+but no presets: for example a direct video file in a container other than MP4
+or WebM, analysed by a Worker without FFmpeg; a direct media file normally has
+presets), the choice is kept as before — the first format, shown in the Format
+box and the estimate, and sent.

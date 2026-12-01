@@ -963,7 +963,7 @@ afterEach(async () => {
 
 // ----------------------------------------------------------------------------
 
-describe("a removed entry never comes back through the page's own paths", () => {
+describe("a removed entry does not come back through the page's own paths while its fingerprint is kept", () => {
   it("baseline (LD-4b): a reload that finds a recorded ready job shows it again and leaves its entry as it is", async () => {
     storeHistory([entryFor(X)]);
     const before = recordJson();
@@ -1017,7 +1017,7 @@ describe("a removed entry never comes back through the page's own paths", () => 
   }
 
   for (const status of ["failed", "cancelled"] as const) {
-    it(`a ${status} job: recorded once when it is first seen ending, removed, and never recorded again`, async () => {
+    it(`a ${status} job: recorded once when it is first seen ending, removed, and not recorded again while its fingerprint is kept`, async () => {
       rememberJob(Z);
       answers(Z, status);
       const page = await loadPage();
@@ -1849,7 +1849,7 @@ describe("other tabs", () => {
     assert.equal(buttonByText(page, "Clear history"), null, "nothing left to clear");
   });
 
-  it("a stale tab removing from its old copy can never bring back what another tab removed", async () => {
+  it("a stale tab removing from its old copy cannot bring back what another tab removed", async () => {
     storeHistory([entryFor(X), entryFor(Y), entryFor(Z)]);
     const stale = await loadPage();
     assert.equal((await removeHistoryItem(X, unheardTab())).kind, "done");
@@ -1882,7 +1882,7 @@ describe("other tabs", () => {
     // The older tab still has X in its own copy and writes it back.
     browserLocal.setItem(LEGACY_HISTORY_STORAGE_KEY, JSON.stringify([entryFor(X), entryFor(Z), entryFor(Y)]));
     await storageEventFromAnotherTab(LEGACY_HISTORY_STORAGE_KEY);
-    assert.ok(!shownHistory(page).includes("Title a1"), "never shown again");
+    assert.ok(!shownHistory(page).includes("Title a1"), "not shown again");
     assert.ok(!storedIds().includes(X));
     assertDetailsGone(X, "Title a1");
   });

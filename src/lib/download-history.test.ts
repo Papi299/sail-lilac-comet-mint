@@ -388,7 +388,7 @@ describe("transitions (pure)", () => {
     for (let day = 1; day <= 5; day += 1) {
       s = apply(s, { kind: "sync" }, leftover, T0 + day * RETIRED_GENERATION_MS).next;
       assert.ok(isRetired(s, id(1)), `still retired on day ${day}`);
-      assert.deepEqual(s.items, [], `never imported again (day ${day})`);
+      assert.deepEqual(s.items, [], `not imported again (day ${day})`);
     }
     const gone = apply(s, { kind: "sync" }, [], T0 + 8 * RETIRED_GENERATION_MS).next;
     const goneLater = apply(gone, { kind: "sync" }, [], T0 + 9 * RETIRED_GENERATION_MS).next;
@@ -447,7 +447,7 @@ describe("the store, one tab", () => {
     assert.deepEqual(removed.kind === "done" ? removed.view.items.map((i) => i.jobId) : null, [id(1)]);
     assertDetailsGone(browser, 2);
     assert.ok(isRetired(browser.state(), id(2)));
-    assert.equal((await recordFinishedJob(job(2), null, 6, tab)).kind, "suppressed", "a removed job never returns");
+    assert.equal((await recordFinishedJob(job(2), null, 6, tab)).kind, "suppressed", "a removed job is suppressed while its fingerprint is kept");
     const cleared = await clearHistory([id(1)], tab);
     assert.equal(cleared.kind, "done");
     assertDetailsGone(browser, 1);
@@ -527,7 +527,7 @@ describe("B01: a change is reported done only when the details are gone", () => 
     const removed = await removeHistoryItem(id(1), tab);
     assert.equal(removed.kind, "incomplete");
     assert.equal(removed.kind === "incomplete" && removed.view.residue, true);
-    assert.deepEqual(browser.listed(), [id(2)], "the entry has left the list for good");
+    assert.deepEqual(browser.listed(), [id(2)], "the entry has left the list");
     assert.ok(isRetired(browser.state(), id(1)));
     const reloaded = await refreshHistory(browser.tab("after-reload"));
     assert.equal(reloaded.kind === "ok" && reloaded.view.residue, true, "a reload still says details are left");
@@ -824,7 +824,7 @@ function commitOrder(browser: Browser, tabs: string[]): string[] {
 
 const OFFSETS = Array.from({ length: 14 }, (_, i) => i);
 
-describe("B02: changes from several tabs never undo each other", () => {
+describe("B02: changes from several tabs do not undo each other", () => {
   it("tab A removes job 1 while tab B removes job 2 — at every start offset", async () => {
     for (const offset of OFFSETS) {
       const browser = new Browser();
@@ -860,7 +860,7 @@ describe("B02: changes from several tabs never undo each other", () => {
     }
   });
 
-  it("Remove and Clear never undo each other, in either order", async () => {
+  it("Remove and Clear do not undo each other, in either order", async () => {
     for (const offset of OFFSETS) {
       for (const removeFirst of [true, false]) {
         const browser = new Browser();

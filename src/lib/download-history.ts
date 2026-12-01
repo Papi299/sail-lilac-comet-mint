@@ -49,18 +49,20 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  * A job still running when the history is cleared has no entry and no
  * fingerprint, so it is recorded when it ends — after the clear.
  *
- * How long a fingerprint is kept. Only until no tab can be told again that its
- * job ended: the Worker answers a job's final status for at most 55 minutes
+ * How long a fingerprint is kept. It is needed while a tab can still be told
+ * that its job ended, and while an older build's copy still holds the job's
+ * details (it keeps that copy from listing the job again: see the end of this
+ * paragraph). The Worker answers a job's final status for at most 55 minutes
  * after it ended (FILE_EXPIRATION_MINUTES, on the Worker's own clock), then
  * EXPIRED or NOT_FOUND, which is never recorded; a fingerprint is retired only
- * after its job was recorded, so it can matter for about an hour at most.
+ * after its job was recorded, so the first need lasts about an hour at most.
  * Fingerprints are kept in two generations: a change made when the current
  * generation is RETIRED_GENERATION_MS (24 hours) old by this browser's clock
  * makes it the earlier one and drops the one before. So a rotation drops a
  * fingerprint only at a change whose browser time is 24 hours or more after
  * that of a change made after it was retired (the one that moved it into the
  * earlier generation): with a clock that is not changed, 24 hours after it was
- * retired at the earliest — 24 times what can matter. Only this browser's clock
+ * retired at the earliest — 24 times that hour. Only this browser's clock
  * is read, and only against itself: never against the Worker's. A clock that
  * went back (a generation starting in the future) merges the two generations
  * into one starting now, which drops nothing beyond the count limit. Each
@@ -68,16 +70,16 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  * first), so storage stays bounded whatever happens. Nothing rotates while the
  * older builds' key cannot be read, or where localStorage does not exist (a job
  * whose details it holds would need its fingerprint): fingerprints then leave
- * by that count only. A fingerprint can therefore be dropped while it may still
- * matter only if RETIRED_GENERATION_LIMIT or more other fingerprints are placed
- * after it within that hour (retired; or kept, by a rotation or by a merge
- * after the clock went back, because an older build's copy still holds their
- * details), or two changes made within that hour read browser times 24 hours or
- * more apart — the clock gaining more than 23 hours on real time within the
- * hour, in one jump or several (correcting a clock that was behind counts). The
- * design record derives both conditions from the code. The count limit also
- * applies to a job whose details an older build's copy still holds: pushed out,
- * it can be imported from that copy again.
+ * by that count only. Within the hour after it was retired, a fingerprint can
+ * therefore be dropped only if RETIRED_GENERATION_LIMIT or more other
+ * fingerprints are placed after it (retired; or kept, by a rotation or by a
+ * merge after the clock went back, because an older build's copy still holds
+ * their details), or two changes made within that hour read browser times 24
+ * hours or more apart — the clock gaining more than 23 hours on real time
+ * within the hour, in one jump or several (correcting a clock that was behind
+ * counts). The design record derives both conditions from the code. For a job
+ * whose details an older build's copy still holds, the count limit applies at
+ * any time: pushed out, the job can be imported from that copy again.
  *
  * Older builds. They read and write `videofetch:history` in localStorage (a
  * plain `HistoryItem[]`). Every change made here first imports that key (its
@@ -106,9 +108,12 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  * before it is imported (that older tab's newest entry is then lost from the
  * list; nothing removed comes back).
  *
- * "Done" means: no copy of the details is left in any storage this site can
- * read. Where localStorage does not exist at all (it is disabled), there is no
- * older copy any page of the site could read, write or check.
+ * "Done" means: after the commit, a read found no copy of the details in the
+ * history's storage this site can read in this browser (this record and the
+ * older builds' key, which an older tab can write again later: see "Older
+ * builds"). The tab's reattachment record (session storage, the job id only)
+ * is not touched. Where localStorage does not exist at all (it is disabled),
+ * there is no older copy any page of the site could read, write or check.
  */
 
 export const HISTORY_DB_NAME = "videofetch-history";
