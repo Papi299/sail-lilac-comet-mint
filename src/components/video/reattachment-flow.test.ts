@@ -15,11 +15,11 @@ import {
 } from "@/lib/active-job-storage";
 import { cancelDownload, getJobStatus, startDownload, type HistoryItem, type PolledJob } from "@/lib/client-api";
 import { createCancelController, type CancelController } from "@/lib/download-cancel";
+import { loadHistory, recordFinishedJob } from "@/lib/download-history";
 import {
   RESTORE_UNAVAILABLE_NOTICE,
   downloaderReducer,
   finishedJobForHistory,
-  historyEntryForJob,
   initialDownloaderState,
   startStatusPollSession,
   statusPollTarget,
@@ -186,6 +186,14 @@ class TabStorage implements Storage {
   }
 }
 
+/** The browser's download history: its localStorage, shared by every page (and reload) of a test. */
+class BrowserHistory {
+  readonly local = new TabStorage();
+  get items(): HistoryItem[] {
+    return loadHistory(this.local);
+  }
+}
+
 class Page {
   state: DownloaderState = initialDownloaderState;
   pollersStarted = 0;
@@ -197,9 +205,9 @@ class Page {
   readonly cancel: CancelController;
   private readonly clock: FakeClock;
   readonly storage: TabStorage;
-  readonly history: { items: HistoryItem[] };
+  readonly history: BrowserHistory;
 
-  constructor(clock: FakeClock, storage: TabStorage, history: { items: HistoryItem[] } = { items: [] }) {
+  constructor(clock: FakeClock, storage: TabStorage, history: BrowserHistory = new BrowserHistory()) {
     this.clock = clock;
     this.storage = storage;
     this.history = history;
@@ -253,14 +261,9 @@ class Page {
         this.poller = startStatusPollSession(target, this.dispatch, (id, signal) => getJobStatus(id, { signal }), this.clock);
       }
     }
+    // The route's own recorder: once per job, never written back (download-history).
     const finished = finishedJobForHistory(this.state);
-    if (finished && finished !== this.lastFinished) {
-      const recorded = this.history.items.some((h) => h.jobId === finished.jobId && h.status === finished.status);
-      if (!recorded) {
-        const entry = historyEntryForJob(finished, null, this.clock.now());
-        this.history.items = [entry, ...this.history.items.filter((h) => h.jobId !== entry.jobId)];
-      }
-    }
+    if (finished && finished !== this.lastFinished) recordFinishedJob(finished, null, this.clock.now(), this.history.local);
     this.lastFinished = finished;
   }
 
@@ -428,7 +431,7 @@ describe("reload during a running job: the SAME job, by one status read — neve
 
 describe("reload after the job ended: its outcome, from the Worker", () => {
   it("after ready: the file, no polling, and history is not rewritten", async () => {
-    const history = { items: [] as HistoryItem[] };
+    const history = new BrowserHistory();
     const clock = new FakeClock();
     const wire = new Wire(clock, [ok(polledJob("ready")), ok(polledJob("ready"))]);
     globalThis.fetch = wire.fetch;

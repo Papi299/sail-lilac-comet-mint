@@ -1178,9 +1178,10 @@ once its entry has gone:
 Both are `{"v":1,"keys":[…]}`. A key is an opaque 64-bit FNV-1a fingerprint of
 the job id (16 hex digits). It cannot be turned back into an id, a title or a
 URL, but it does match an id someone already holds. Nothing else about a
-removed job is kept: its entry, title and thumbnail are deleted from storage. A
-job that was still running when the history was cleared is recorded when it
-ends. No browser or Worker clock is compared.
+removed job is kept: its entry, title and thumbnail are deleted from storage in
+the same operation (should that one write fail, they stay hidden and the next
+history write deletes them). A job that was still running when the history was
+cleared is recorded when it ends. No browser or Worker clock is compared.
 
 localStorage has no cross-tab transactions. Every change re-reads storage
 first, so a tab's old copy of the list can never put a removed entry back. Two

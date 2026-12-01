@@ -392,6 +392,26 @@ describe("removing one entry", () => {
     assert.ok(!(storage.map.get(HISTORY_STORAGE_KEY) ?? "").includes(id(1)));
   });
 
+  it("also deletes the details of earlier-removed entries a stale tab wrote back", () => {
+    const storage = new TestStorage();
+    // E was removed, then a stale tab's recording wrote E back into the array.
+    storeItems(storage, [entry(5), entry(6), entry(7)]);
+    storage.map.set(HISTORY_REMOVED_STORAGE_KEY, JSON.stringify({ v: 1, keys: [historyJobKey(id(5))] }));
+    assert.deepEqual(removeHistoryItem(id(6), storage), { ok: true });
+    const raw = storage.map.get(HISTORY_STORAGE_KEY) ?? "";
+    for (const gone of [id(5), "Clip 5", id(6), "Clip 6"]) assert.ok(!raw.includes(gone), `${gone} deleted`);
+    assert.deepEqual(ids(readOk(storage)), [id(7)]);
+  });
+
+  it("removing an entry that is listed but still stored deletes its details", () => {
+    const storage = new TestStorage();
+    storeItems(storage, [entry(5), entry(7)]);
+    storage.map.set(HISTORY_REMOVED_STORAGE_KEY, JSON.stringify({ v: 1, keys: [historyJobKey(id(5))] }));
+    assert.deepEqual(removeHistoryItem(id(5), storage), { ok: true });
+    assert.deepEqual(storage.writes, [`set ${HISTORY_STORAGE_KEY}`], "already listed: only the details are deleted");
+    assert.ok(!(storage.map.get(HISTORY_STORAGE_KEY) ?? "").includes(id(5)));
+  });
+
   it("reports failure when storage is missing or refuses access", () => {
     assert.deepEqual(removeHistoryItem(id(1), null), { ok: false });
     const blocked = new TestStorage();
@@ -517,7 +537,9 @@ describe("the id lists stay bounded and survive damage element by element", () =
     storeItems(storage, [entry(1)]);
     storage.map.set(HISTORY_REMOVED_STORAGE_KEY, JSON.stringify({ v: 2, keys: [historyJobKey(id(1))] }));
     assert.deepEqual(readOk(storage), []);
-    for (const raw of ["{", "[]", "null", JSON.stringify({ v: 1, keys: "x" }), JSON.stringify({ v: 1, keys: ["0".repeat(16)], pad: "x".repeat(17_000) })]) {
+    // The oversized value names id(1)'s own key: were it honoured, id(1) would be hidden.
+    const oversized = JSON.stringify({ v: 1, keys: [historyJobKey(id(1))], pad: "x".repeat(17_000) });
+    for (const raw of ["{", "[]", "null", JSON.stringify({ v: 1, keys: "x" }), oversized]) {
       storage.map.set(HISTORY_REMOVED_STORAGE_KEY, raw);
       assert.deepEqual(ids(readOk(storage)), [id(1)], raw.slice(0, 20));
     }

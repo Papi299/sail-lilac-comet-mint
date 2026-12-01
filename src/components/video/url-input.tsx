@@ -29,18 +29,20 @@ export function UrlInput({ value, onChange, onSubmit, loading, disabled }: Props
   const [error, setError] = useState<string | null>(null);
   const [recent, setRecent] = useState<string[]>([]);
   const [focused, setFocused] = useState(false);
-  const [status, setStatus] = useState("");
+  const [status, setStatus] = useState<{ text: string; id: number } | null>(null);
+  const statuses = useRef(0);
   const sampleButton = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     setRecent(loadRecentUrls());
   }, []);
 
-  // A live region announces changes only: empty it after a while, so the same
-  // message said again later is announced again.
+  // A live region announces DOM changes: each message is a new node (its own
+  // key), so the same words said twice are announced twice; it is emptied a
+  // while later.
   useEffect(() => {
     if (!status) return;
-    const timer = setTimeout(() => setStatus(""), ANNOUNCEMENT_MS);
+    const timer = setTimeout(() => setStatus(null), ANNOUNCEMENT_MS);
     return () => clearTimeout(timer);
   }, [status]);
 
@@ -49,7 +51,8 @@ export function UrlInput({ value, onChange, onSubmit, loading, disabled }: Props
     const cleared = clearRecentUrls();
     // What storage now holds, whatever happened.
     setRecent(loadRecentUrls());
-    setStatus(cleared ? RECENT_LINKS_CLEARED_STATUS : RECENT_LINKS_CLEAR_FAILED);
+    statuses.current += 1;
+    setStatus({ text: cleared ? RECENT_LINKS_CLEARED_STATUS : RECENT_LINKS_CLEAR_FAILED, id: statuses.current });
     if (!cleared) setError(RECENT_LINKS_CLEAR_FAILED);
     // The control disappears with the list; keyboard focus stays in this row.
     if (cleared && hadFocus) sampleButton.current?.focus();
@@ -192,7 +195,7 @@ export function UrlInput({ value, onChange, onSubmit, loading, disabled }: Props
         </div>
       </div>
       <p role="status" aria-live="polite" className="sr-only">
-        {status}
+        {status ? <span key={status.id}>{status.text}</span> : null}
       </p>
       {focused && recent.length > 0 ? (
         <div className="rounded-xl bg-card px-3 py-2 shadow-[var(--shadow-border)]">

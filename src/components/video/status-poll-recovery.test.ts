@@ -7,10 +7,10 @@ import { createElement, Fragment, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import { getJobStatus, startDownload, type HistoryItem, type PolledJob } from "@/lib/client-api";
+import { loadHistory, recordFinishedJob } from "@/lib/download-history";
 import {
   downloaderReducer,
   finishedJobForHistory,
-  historyEntryForJob,
   initialDownloaderState,
   startStatusPollSession,
   statusPollTarget,
@@ -61,9 +61,33 @@ const {
  * `Page` stands in for the route: it owns the reducer state, runs the polling
  * session through the same `startStatusPollSession` the route's effect uses —
  * restarting it only when `statusPollTarget`'s job or session changes, as the
- * effect's dependencies do — records history from `finishedJobForHistory`, and
+ * effect's dependencies do — records history from `finishedJobForHistory`
+ * through the route's own `recordFinishedJob` (into this page's storage), and
  * renders the job region with the route's own conditions and components.
  */
+
+/** This page's localStorage (the download history lives there). */
+class LocalStorageDouble implements Storage {
+  private readonly map = new Map<string, string>();
+  get length() {
+    return this.map.size;
+  }
+  clear() {
+    this.map.clear();
+  }
+  getItem(key: string) {
+    return this.map.get(key) ?? null;
+  }
+  key(index: number) {
+    return [...this.map.keys()][index] ?? null;
+  }
+  removeItem(key: string) {
+    this.map.delete(key);
+  }
+  setItem(key: string, value: string) {
+    this.map.set(key, value);
+  }
+}
 
 type WireStep = { latencyMs?: number } & (
   | { status: number; body: unknown }
@@ -145,7 +169,7 @@ class Wire {
 
 class Page {
   state: DownloaderState = initialDownloaderState;
-  history: HistoryItem[] = [];
+  private readonly local = new LocalStorageDouble();
   pollersStarted = 0;
   private poller: JobStatusPoller | null = null;
   private pollKey: { jobId: string; session: StatusPollSession } | null = null;
@@ -183,10 +207,14 @@ class Page {
     }
     const finished = finishedJobForHistory(this.state);
     if (finished && finished !== this.lastFinished) {
-      const entry = historyEntryForJob(finished, { title: "Analyzed title", thumbnail: null }, this.clock.now());
-      this.history = [entry, ...this.history.filter((h) => h.jobId !== entry.jobId)];
+      recordFinishedJob(finished, { title: "Analyzed title", thumbnail: null }, this.clock.now(), this.local);
     }
     this.lastFinished = finished;
+  }
+
+  /** The history this page shows: what the route reads back after recording. */
+  get history(): HistoryItem[] {
+    return loadHistory(this.local);
   }
 
   /** The route's handleDownload, through the real client. */

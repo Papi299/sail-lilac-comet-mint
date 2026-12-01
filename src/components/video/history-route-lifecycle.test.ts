@@ -17,7 +17,14 @@ import {
   recordFinishedJob,
   removeHistoryItem,
 } from "@/lib/download-history";
-import { HISTORY_EMPTY, HISTORY_REMOVE_FAILED } from "@/lib/download-history-ui";
+import {
+  CLEAR_HISTORY_TITLE,
+  HISTORY_CLEAR_FAILED,
+  HISTORY_CLEARED_STATUS,
+  HISTORY_EMPTY,
+  HISTORY_REMOVE_FAILED,
+  historyRemovedStatus,
+} from "@/lib/download-history-ui";
 import { historyEntryForJob } from "@/lib/downloader-state";
 import { polledJob } from "@/lib/job-status-poll.fixtures";
 
@@ -35,15 +42,25 @@ import { polledJob } from "@/lib/job-status-poll.fixtures";
  * storage write is logged, and a `storage` event is delivered exactly as a
  * browser delivers it to the OTHER tabs.
  *
- * What a person does on the page is a click on the page's own controls (the
- * same root-listener click the gate test uses). The clear-history DIALOG is
- * Radix UI and needs a real DOM, so its confirm is exercised in the browser
- * review kit; here, a clear made in another tab is `clearHistory` — the same
- * function the confirm calls — followed by that tab's storage event.
+ * What a person does on the page is a click (or a typed value) on the page's
+ * own controls, delivered to React's listeners on the root as in the gate test.
+ * Radix UI's dialog needs a real DOM, so this file alone swaps
+ * `@/components/ui/alert-dialog` for history-route-lifecycle.dialog-double.tsx
+ * (same parts, same open/confirm/cancel behaviour, rendered inline): the clear
+ * confirm runs through the real section and the real page handler. Focus,
+ * Escape and layout are checked in a real browser (the review kit). A change
+ * made in ANOTHER tab is the storage function itself, followed by that tab's
+ * storage event.
  */
+
+const DIALOG_DOUBLE = new URL("./history-route-lifecycle.dialog-double.tsx", import.meta.url).href;
 
 // Node strips types from .ts but cannot load .tsx; see source-quality-render.test.ts.
 registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "@/components/ui/alert-dialog") return { url: DIALOG_DOUBLE, shortCircuit: true };
+    return nextResolve(specifier, context);
+  },
   load(url, context, nextLoad) {
     if (!url.startsWith("file:") || !url.endsWith(".tsx")) return nextLoad(url, context);
     const fileName = fileURLToPath(url);
@@ -298,6 +315,15 @@ class FakeIFrameElement {}
 /** localStorage of this browser profile, shared by its tabs; writes can be made to fail. */
 class BrowserStorage extends LoggedStorage {
   readonly failSet = new Set<string>();
+  /** When true, every read throws (the window still hands the store out). */
+  failGet = false;
+  readAttempts = 0;
+
+  getItem(key: string): string | null {
+    this.readAttempts += 1;
+    if (this.failGet) throw new DOMException("The operation is insecure.", "SecurityError");
+    return super.getItem(key);
+  }
 
   setItem(key: string, value: string): void {
     if (this.failSet.has(key)) throw new DOMException("The quota has been exceeded.", "QuotaExceededError");
@@ -305,8 +331,22 @@ class BrowserStorage extends LoggedStorage {
   }
 }
 
+/** This tab's sessionStorage; removing a key can be made to fail. */
+class TabStorage extends LoggedStorage {
+  failRemove = false;
+
+  removeItem(key: string): void {
+    if (this.failRemove) throw new DOMException("The operation is insecure.", "SecurityError");
+    super.removeItem(key);
+  }
+}
+
 const fakeDocument = new FakeDocument();
-const tabSession = new LoggedStorage();
+// React DOM decides once, when it loads, whether the browser has `input`
+// events (`'oninput' in document`); without them it falls back to a legacy
+// keyup/selectionchange polyfill. Every browser has them.
+Object.assign(fakeDocument, { oninput: null });
+const tabSession = new TabStorage();
 const browserLocal = new BrowserStorage();
 /** When true, reading `window.localStorage` throws, as with site data blocked. */
 let localBlocked = false;
@@ -406,12 +446,17 @@ function answers(jobId: string, ...statuses: Array<PolledJob["status"] | 500>): 
  * it with the job's terminal status — so "an answer that arrives after the
  * person removed or cleared" is reproduced deterministically, never by timing.
  */
-function holdStatus(jobId: string): { release: (status: PolledJob["status"]) => Promise<void> } {
+function holdStatus(
+  jobId: string,
+  options: { first?: PolledJob["status"] } = {},
+): { release: (status: PolledJob["status"]) => Promise<void> } {
   let answer!: (response: Response) => void;
   const held = new Promise<Response>((resolve) => {
     answer = resolve;
   });
-  network.plans.set(jobId, [() => held]);
+  // With `first`, that answer comes back at once and the NEXT read is held.
+  const first = options.first;
+  network.plans.set(jobId, first ? [() => json(200, jobFor(jobId, first)), () => held] : [() => held]);
   return {
     release: async (status) => {
       network.plans.set(jobId, [() => json(200, jobFor(jobId, status))]);
@@ -535,14 +580,87 @@ async function click(page: Page, target: FakeElement): Promise<void> {
   });
 }
 
-/** Another tab changed `key` in this profile's localStorage: the event this window receives. */
-async function storageEventFromAnotherTab(key: string | null, storageArea: Storage = browserLocal): Promise<void> {
+/** Typing into a field: its value changes, then React's root listeners get the `input` event. */
+async function typeInto(page: Page, input: FakeElement, value: string): Promise<void> {
+  const field = input as unknown as { value: string; type?: string };
+  // A browser's <input> without a type attribute reports "text"; React's
+  // change handling checks it.
+  field.type ??= "text";
+  field.value = value;
+  const event = {
+    type: "input",
+    target: input,
+    srcElement: input,
+    bubbles: true,
+    cancelable: false,
+    defaultPrevented: false,
+    isTrusted: true,
+    timeStamp: Date.now(),
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    stopPropagation(): void {
+      // React propagates through its own tree.
+    },
+  };
   await act(async () => {
-    for (const entry of [...windowListeners]) {
-      if (entry.type === "storage") entry.listener({ type: "storage", key, storageArea, newValue: null, oldValue: null, url: "" });
+    for (const capture of [true, false]) {
+      for (const entry of page.container.listeners) {
+        if (entry.type === "input" && entry.capture === capture) entry.listener(event);
+      }
     }
     await pause(0);
   });
+}
+
+/** Another tab changed `key` in this profile's localStorage: the event this window receives. */
+async function storageEventFromAnotherTab(key: string | null, storageArea: Storage = browserLocal): Promise<void> {
+  await windowEvent({ type: "storage", key, storageArea, newValue: null, oldValue: null, url: "" });
+}
+
+/** An event delivered to the window's listeners (storage, pageshow, …). */
+async function windowEvent(event: { type: string } & Record<string, unknown>): Promise<void> {
+  await act(async () => {
+    for (const entry of [...windowListeners]) {
+      if (entry.type === event.type) entry.listener(event);
+    }
+    await pause(0);
+  });
+}
+
+/** The tab is hidden or shown again: `document.visibilityState`, then `visibilitychange` on the document. */
+async function visibility(state: "hidden" | "visible"): Promise<void> {
+  (fakeDocument as unknown as { visibilityState: string }).visibilityState = state;
+  await act(async () => {
+    for (const entry of [...fakeDocument.listeners]) {
+      if (entry.type === "visibilitychange") entry.listener({ type: "visibilitychange" });
+    }
+    await pause(0);
+  });
+}
+
+/** Replaces `toast.error` while `run` runs, and returns what it was asked to show. */
+async function toastErrors(run: () => Promise<void>): Promise<unknown[]> {
+  const errors: unknown[] = [];
+  const original = toast.error;
+  toast.error = ((message: unknown) => {
+    errors.push(message);
+    return 0;
+  }) as typeof toast.error;
+  try {
+    await run();
+  } finally {
+    toast.error = original;
+  }
+  return errors;
+}
+
+function dialogButton(page: Page, label: string): FakeElement {
+  const [dialog] = findAll(page.container, (e) => e.getAttribute("role") === "alertdialog");
+  assert.ok(dialog, "the confirmation is open");
+  const [button] = findAll(dialog, (e) => e.tagName === "BUTTON" && e.textContent.trim() === label);
+  assert.ok(button, `the dialog's ${label} button`);
+  return button;
 }
 
 const historyWrites = () => browserLocal.writes.filter((w) => w.includes(HISTORY_STORAGE_KEY) && !w.includes(":v1"));
@@ -565,9 +683,12 @@ afterEach(async () => {
   fakeDocument.body.childNodes.length = 0;
   network.reset();
   tabSession.reset();
+  tabSession.failRemove = false;
   browserLocal.reset();
   browserLocal.failSet.clear();
+  browserLocal.failGet = false;
   localBlocked = false;
+  delete (fakeDocument as unknown as { visibilityState?: string }).visibilityState;
   assert.equal(windowListeners.filter((e) => e.type === "storage").length, 0, "every page removed its listeners");
 });
 
@@ -745,14 +866,17 @@ describe("new outcomes are still recorded", () => {
   it("a job that was still running when history was cleared is recorded once when it ends", async () => {
     storeHistory([entryFor(X)]);
     rememberJob(RUNNING);
-    answers(RUNNING, "downloading", "ready");
+    // The first read answers "downloading"; the next one is held until after the clear.
+    const status = holdStatus(RUNNING, { first: "downloading" });
     const page = await loadPage();
-    await waitFor(() => page.text().includes("Regression") || page.text().includes("Title d4"), "the running job");
+    await waitFor(() => page.text().includes("Title d4"), "the running job");
+    await waitFor(() => network.requests.filter((r) => r.endsWith(`${RUNNING}/status`)).length >= 2, "the next read in flight", 3_000);
     // History is cleared (in this or another tab) while the job runs.
     assert.deepEqual(clearHistory([X], browserLocal), { ok: true });
     await storageEventFromAnotherTab(HISTORY_STORAGE_KEY);
     assert.deepEqual(shownHistory(page), []);
-    await waitFor(() => page.text().includes("Your video is ready"), "the job to end", 6_000);
+    await status.release("ready");
+    await waitFor(() => page.text().includes("Your video is ready"), "the job to end");
     await waitFor(() => shownHistory(page).length === 1, "the outcome to be recorded");
     assert.deepEqual(storedIds(), [RUNNING]);
     assert.deepEqual(shownHistory(page), ["Title d4"]);
@@ -765,6 +889,100 @@ describe("new outcomes are still recorded", () => {
     assert.deepEqual(historyWrites(), []);
     assert.deepEqual(storedIds(), [RUNNING]);
     assertOnlyReads();
+  });
+});
+
+describe("clearing the history from this page", () => {
+  it("the confirm clears every entry stored or shown, announces it, and the list says it is empty", async () => {
+    storeHistory([entryFor(X), entryFor(Y), entryFor(Z)]);
+    const page = await loadPage();
+    // Another tab's write dropped Z from storage without an event reaching this
+    // page (an older copy of the list): Z is still shown here.
+    browserLocal.setItem(HISTORY_STORAGE_KEY, JSON.stringify([entryFor(X), entryFor(Y)]));
+    browserLocal.writes.length = 0;
+    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2", "Title c3"]);
+    await click(page, buttonByText(page, "Clear history")!);
+    assert.ok(page.text().includes(CLEAR_HISTORY_TITLE), "asks first");
+    assert.deepEqual(browserLocal.writes, [], "nothing changes before the confirm");
+    const errors = await toastErrors(() => click(page, dialogButton(page, "Clear history")));
+    assert.deepEqual(errors, []);
+    assert.deepEqual(browserLocal.writes, [`set ${HISTORY_REMOVED_STORAGE_KEY}`, `remove ${HISTORY_STORAGE_KEY}`]);
+    assert.deepEqual(new Set(listed(HISTORY_REMOVED_STORAGE_KEY)), new Set([X, Y, Z].map(historyJobKey)), "every shown entry, even one storage no longer held");
+    assert.deepEqual(shownHistory(page), []);
+    assert.ok(page.text().includes(HISTORY_EMPTY));
+    assert.ok(page.text().includes(HISTORY_CLEARED_STATUS), "announced");
+    assert.ok(!page.text().includes(CLEAR_HISTORY_TITLE), "the confirmation closed");
+    assert.deepEqual(tabSession.writes, [], "nothing in the tab's session storage");
+    assertOnlyReads();
+  });
+
+  it("Cancel changes nothing", async () => {
+    storeHistory([entryFor(X), entryFor(Y)]);
+    const page = await loadPage();
+    await click(page, buttonByText(page, "Clear history")!);
+    await click(page, dialogButton(page, "Cancel"));
+    assert.ok(!page.text().includes(CLEAR_HISTORY_TITLE), "closed");
+    assert.deepEqual(browserLocal.writes, []);
+    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"]);
+    assert.ok(!page.text().includes(HISTORY_CLEARED_STATUS));
+  });
+
+  it("a clear that cannot be stored keeps the list, says so, and announces nothing", async () => {
+    storeHistory([entryFor(X), entryFor(Y)]);
+    const page = await loadPage();
+    browserLocal.failSet.add(HISTORY_REMOVED_STORAGE_KEY);
+    await click(page, buttonByText(page, "Clear history")!);
+    const errors = await toastErrors(() => click(page, dialogButton(page, "Clear history")));
+    assert.deepEqual(errors, [HISTORY_CLEAR_FAILED]);
+    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"]);
+    assert.deepEqual(storedIds(), [X, Y]);
+    assert.ok(!page.text().includes(HISTORY_CLEARED_STATUS), "no success is announced");
+    assert.ok(!page.text().includes(HISTORY_EMPTY));
+  });
+});
+
+describe("announcements", () => {
+  it("the same words twice are announced twice: a new node in the status region each time", async () => {
+    storeHistory([{ ...entryFor(X), title: "video" }, { ...entryFor(Y), title: "video" }]);
+    const page = await loadPage();
+    const region = () => {
+      // The history section (the hero is a <section> too).
+      const [section] = findAll(page.container, (e) => e.tagName === "SECTION" && e.getAttribute("aria-labelledby") !== null);
+      const [status] = findAll(section, (e) => e.getAttribute("role") === "status");
+      return status;
+    };
+    assert.equal(region().textContent, "", "silent until something happens");
+    await click(page, removeButton(page, "video"));
+    const first = region().childNodes[0];
+    assert.equal(region().textContent, historyRemovedStatus("video"));
+    await click(page, removeButton(page, "video"));
+    const second = region().childNodes[0];
+    assert.equal(region().textContent, historyRemovedStatus("video"));
+    assert.notEqual(second, first, "a new node, so assistive technology announces it again");
+  });
+});
+
+describe("pages that missed other tabs' events", () => {
+  it("a page restored from the back/forward cache re-reads the list; an ordinary pageshow does not need to", async () => {
+    storeHistory([entryFor(X), entryFor(Y)]);
+    const page = await loadPage();
+    // Another tab removed X while this page was frozen: no storage event reached it.
+    assert.deepEqual(removeHistoryItem(X, browserLocal), { ok: true });
+    await windowEvent({ type: "pageshow", persisted: false });
+    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"]);
+    await windowEvent({ type: "pageshow", persisted: true });
+    assert.deepEqual(shownHistory(page), ["Title b2"]);
+  });
+
+  it("a tab shown again re-reads the list; hiding it does not", async () => {
+    storeHistory([entryFor(X), entryFor(Y)]);
+    const page = await loadPage();
+    assert.deepEqual(clearHistory([], browserLocal), { ok: true });
+    await visibility("hidden");
+    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"]);
+    await visibility("visible");
+    assert.deepEqual(shownHistory(page), []);
+    assert.ok(page.text().includes(HISTORY_EMPTY));
   });
 });
 
@@ -818,20 +1036,11 @@ describe("storage that fails or cannot be read", () => {
     storeHistory([entryFor(X), entryFor(Y)]);
     const page = await loadPage();
     browserLocal.failSet.add(HISTORY_REMOVED_STORAGE_KEY);
-    const errors: unknown[] = [];
-    const original = toast.error;
-    toast.error = ((message: unknown) => {
-      errors.push(message);
-      return 0;
-    }) as typeof toast.error;
-    try {
-      await click(page, removeButton(page, "Title a1"));
-    } finally {
-      toast.error = original;
-    }
+    const errors = await toastErrors(() => click(page, removeButton(page, "Title a1")));
     assert.deepEqual(errors, [HISTORY_REMOVE_FAILED]);
     assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"]);
     assert.deepEqual(storedIds(), [X, Y]);
+    assert.ok(!page.text().includes(historyRemovedStatus("Title a1")), "no success is announced");
   });
 
   it("with site data blocked the page still works and shows no history", async () => {
@@ -846,9 +1055,18 @@ describe("storage that fails or cannot be read", () => {
   it("a list already shown is kept when storage later cannot be read", async () => {
     storeHistory([entryFor(X), entryFor(Y)]);
     const page = await loadPage();
-    localBlocked = true;
-    await storageEventFromAnotherTab(HISTORY_STORAGE_KEY, browserLocal);
+    // The store now refuses reads (the window still hands it out): the
+    // event IS a history event, the page tries to re-read — and keeps its list.
+    browserLocal.failGet = true;
+    const attempts = browserLocal.readAttempts;
+    await storageEventFromAnotherTab(HISTORY_STORAGE_KEY);
+    assert.ok(browserLocal.readAttempts > attempts, "the page did try to re-read");
     assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"], "not blanked by a failed read");
+    // Blocked entirely (the window refuses to hand the store out): the same.
+    browserLocal.failGet = false;
+    localBlocked = true;
+    await storageEventFromAnotherTab(HISTORY_STORAGE_KEY);
+    assert.deepEqual(shownHistory(page), ["Title a1", "Title b2"]);
   });
 
   it("a malformed history and malformed id lists never break the page", async () => {
@@ -888,6 +1106,32 @@ describe("recent links", () => {
     assert.ok(page.text().includes("Recent links cleared."), "announced");
     assert.ok(page.text().includes("Your video is ready"), "the job is still shown");
     assertOnlyReads();
+  });
+
+  it("keeps the link typed in the field", async () => {
+    tabSession.setItem(RECENT_URLS_STORAGE_KEY, JSON.stringify(["https://www.example.com/a"]));
+    const page = await loadPage();
+    const [input] = findAll(page.container, (e) => e.tagName === "INPUT" && e.getAttribute("aria-label") === "Video URL");
+    assert.ok(input, "the URL field");
+    await typeInto(page, input, "https://www.example.com/watch?v=typed");
+    const typed = () => (input as unknown as { value: string }).value;
+    assert.equal(typed(), "https://www.example.com/watch?v=typed");
+    assert.ok(page.text().includes("Detected: example.com"), "the page took the typed link");
+    await click(page, buttonByText(page, "Clear recent links")!);
+    assert.equal(tabSession.getItem(RECENT_URLS_STORAGE_KEY), null);
+    assert.equal(typed(), "https://www.example.com/watch?v=typed", "the typed link is kept");
+    assert.ok(page.text().includes("Detected: example.com"));
+  });
+
+  it("a clear the tab's storage refuses is reported, not announced as done", async () => {
+    tabSession.setItem(RECENT_URLS_STORAGE_KEY, JSON.stringify(["https://www.example.com/a"]));
+    const page = await loadPage();
+    tabSession.failRemove = true;
+    await click(page, buttonByText(page, "Clear recent links")!);
+    assert.ok(page.text().includes("We couldn't clear recent links in this browser."));
+    assert.ok(!page.text().includes("Recent links cleared."));
+    assert.ok(buttonByText(page, "Clear recent links"), "still offered: the links are still there");
+    assert.equal(tabSession.getItem(RECENT_URLS_STORAGE_KEY), JSON.stringify(["https://www.example.com/a"]));
   });
 
   it("is not offered when there are no recent links", async () => {

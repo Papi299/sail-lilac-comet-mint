@@ -44,6 +44,8 @@ import {
 
 const ANNOUNCEMENT_MS = 5_000;
 
+type Announcement = { text: string; id: number };
+
 type Props = {
   items: HistoryItem[];
   /** Removes one entry; true when the removal was stored. */
@@ -55,7 +57,8 @@ type Props = {
 export function DownloadHistory({ items, onRemove, onClear }: Props) {
   const headingId = useId();
   const [hadEntries, setHadEntries] = useState(items.length > 0);
-  const [announcement, setAnnouncement] = useState("");
+  const [announcement, setAnnouncement] = useState<Announcement | null>(null);
+  const announcements = useRef(0);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const removeButtons = useRef<(HTMLButtonElement | null)[]>([]);
   const emptyLine = useRef<HTMLParagraphElement>(null);
@@ -68,11 +71,16 @@ export function DownloadHistory({ items, onRemove, onClear }: Props) {
   // pattern for remembering a previous value without an effect).
   if (items.length > 0 && !hadEntries) setHadEntries(true);
 
-  // A live region announces changes only: empty it after a while, so the same
-  // message said again later is announced again.
+  // A live region announces DOM changes: each message is a new node (its own
+  // key), so the same words said twice are announced twice; it is emptied a
+  // while later.
+  function announce(text: string) {
+    announcements.current += 1;
+    setAnnouncement({ text, id: announcements.current });
+  }
   useEffect(() => {
     if (!announcement) return;
-    const timer = setTimeout(() => setAnnouncement(""), ANNOUNCEMENT_MS);
+    const timer = setTimeout(() => setAnnouncement(null), ANNOUNCEMENT_MS);
     return () => clearTimeout(timer);
   }, [announcement]);
 
@@ -96,14 +104,14 @@ export function DownloadHistory({ items, onRemove, onClear }: Props) {
     // another entry.
     const hadFocus = fromKeyboard && typeof document !== "undefined" && document.activeElement === button;
     if (!onRemove(item.jobId)) return;
-    setAnnouncement(historyRemovedStatus(item.title));
+    announce(historyRemovedStatus(item.title));
     focusAfterRemoval.current = hadFocus ? index : null;
   }
 
   function confirmClear() {
     const stored = onClear();
     clearedHere.current = stored;
-    if (stored) setAnnouncement(HISTORY_CLEARED_STATUS);
+    if (stored) announce(HISTORY_CLEARED_STATUS);
   }
 
   return (
@@ -179,7 +187,7 @@ export function DownloadHistory({ items, onRemove, onClear }: Props) {
           </p>
         )}
         <p role="status" aria-live="polite" className="sr-only">
-          {announcement}
+          {announcement ? <span key={announcement.id}>{announcement.text}</span> : null}
         </p>
       </section>
       <AlertDialogContent
