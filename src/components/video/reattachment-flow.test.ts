@@ -16,10 +16,18 @@ import {
 import { cancelDownload, getJobStatus, startDownload, type HistoryItem, type PolledJob } from "@/lib/client-api";
 import { createCancelController, type CancelController } from "@/lib/download-cancel";
 import {
+  HISTORY_DB_NAME,
+  HISTORY_RECORD_KEY,
+  HISTORY_STORE_NAME,
+  parseStoredHistory,
+  recordFinishedJob,
+  type HistoryEnvironment,
+} from "@/lib/download-history";
+import { FakeIndexedDB } from "@/lib/download-history.fixtures";
+import {
   RESTORE_UNAVAILABLE_NOTICE,
   downloaderReducer,
   finishedJobForHistory,
-  historyEntryForJob,
   initialDownloaderState,
   startStatusPollSession,
   statusPollTarget,
@@ -186,6 +194,17 @@ class TabStorage implements Storage {
   }
 }
 
+/** The browser's download history: its IndexedDB store, shared by every page (and reload) of a test. */
+class BrowserHistory {
+  readonly db = new FakeIndexedDB();
+  readonly env: HistoryEnvironment = { indexedDB: this.db.tab("browser"), localStorage: null, BroadcastChannel: null, now: () => 0 };
+  /** The entries as stored once every recording has committed. */
+  async items(): Promise<HistoryItem[]> {
+    await this.db.settle();
+    return parseStoredHistory(this.db.committed(HISTORY_DB_NAME, HISTORY_STORE_NAME, HISTORY_RECORD_KEY))?.items ?? [];
+  }
+}
+
 class Page {
   state: DownloaderState = initialDownloaderState;
   pollersStarted = 0;
@@ -197,9 +216,9 @@ class Page {
   readonly cancel: CancelController;
   private readonly clock: FakeClock;
   readonly storage: TabStorage;
-  readonly history: { items: HistoryItem[] };
+  readonly history: BrowserHistory;
 
-  constructor(clock: FakeClock, storage: TabStorage, history: { items: HistoryItem[] } = { items: [] }) {
+  constructor(clock: FakeClock, storage: TabStorage, history: BrowserHistory = new BrowserHistory()) {
     this.clock = clock;
     this.storage = storage;
     this.history = history;
@@ -253,14 +272,9 @@ class Page {
         this.poller = startStatusPollSession(target, this.dispatch, (id, signal) => getJobStatus(id, { signal }), this.clock);
       }
     }
+    // The route's own recorder: once per job; not written back while its fingerprint is kept (download-history).
     const finished = finishedJobForHistory(this.state);
-    if (finished && finished !== this.lastFinished) {
-      const recorded = this.history.items.some((h) => h.jobId === finished.jobId && h.status === finished.status);
-      if (!recorded) {
-        const entry = historyEntryForJob(finished, null, this.clock.now());
-        this.history.items = [entry, ...this.history.items.filter((h) => h.jobId !== entry.jobId)];
-      }
-    }
+    if (finished && finished !== this.lastFinished) void recordFinishedJob(finished, null, this.clock.now(), this.history.env);
     this.lastFinished = finished;
   }
 
@@ -428,7 +442,7 @@ describe("reload during a running job: the SAME job, by one status read — neve
 
 describe("reload after the job ended: its outcome, from the Worker", () => {
   it("after ready: the file, no polling, and history is not rewritten", async () => {
-    const history = { items: [] as HistoryItem[] };
+    const history = new BrowserHistory();
     const clock = new FakeClock();
     const wire = new Wire(clock, [ok(polledJob("ready")), ok(polledJob("ready"))]);
     globalThis.fetch = wire.fetch;
@@ -443,7 +457,7 @@ describe("reload after the job ended: its outcome, from the Worker", () => {
       page.unmount();
     }
     assert.deepEqual(wire.statusCalls, [JOB_ID, JOB_ID], "one read per reload, then nothing");
-    assert.equal(history.items.length, 1);
+    assert.equal((await history.items()).length, 1);
     assert.equal(wire.createCalls, 0);
   });
 

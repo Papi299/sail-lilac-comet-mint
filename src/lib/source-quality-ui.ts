@@ -1,5 +1,6 @@
-import { formatBytes } from "@/lib/utils";
+import { fileSizeSuffix } from "@/lib/estimated-size";
 import type {
+  NormalizedFormat,
   QualityPreset,
   SourceQuality,
   SourceQualityWithheld,
@@ -28,6 +29,7 @@ import type {
  */
 
 export const BEST_PRESET_ID = "preset:best";
+export const MP3_PRESET_ID = "preset:mp3";
 
 type Analyzed = Pick<VideoMetadata, "presets" | "sourceQuality">;
 
@@ -117,6 +119,19 @@ export function isAdvancedAvailable(video: Pick<VideoMetadata, "formats">): bool
   return video.formats.length > 0;
 }
 
+/** Whether the Simple list is the one on screen: chosen, or the only one there is. */
+export function showsSimpleOptions(video: Pick<VideoMetadata, "formats">, simpleMode: boolean): boolean {
+  return simpleMode || !isAdvancedAvailable(video);
+}
+
+/** The options on screen for `simpleMode` (see `shownSelectionId` in download-options). */
+export function shownOptions(
+  video: Analyzed & Pick<VideoMetadata, "formats">,
+  simpleMode: boolean,
+): QualityOption[] {
+  return showsSimpleOptions(video, simpleMode) ? qualityOptions(video) : advancedOptions(video);
+}
+
 /**
  * The label shown for a preset. Only `preset:best` changes, and only when P1
  * metadata exists; its rung comes from the executable preset itself, never from
@@ -131,14 +146,50 @@ export function presetDisplayLabel(
   return rung ? `Best downloadable — ${rung}` : "Best downloadable";
 }
 
-/** Simple-mode options: exactly one per preset, in order, valued by its id. */
+/**
+ * Simple-mode options: exactly one per preset, in order, valued by its id. A
+ * preset's reported size follows its label; one without a reported size gets
+ * none (see estimated-size).
+ */
 export function qualityOptions(video: Analyzed): QualityOption[] {
   return video.presets.map((preset) => ({
     value: preset.id,
-    label:
-      presetDisplayLabel(preset, video) +
-      (preset.fileSize ? ` · ${formatBytes(preset.fileSize)}` : ""),
+    label: presetDisplayLabel(preset, video) + fileSizeSuffix(preset.fileSize),
   }));
+}
+
+/** The raw-format groups Advanced lists, in order; a format in no group is not listed. */
+const ADVANCED_GROUPS = ["2160p", "1440p", "1080p", "720p", "480p", "360p", "240p", "144p", "audio", "unknown"];
+
+/**
+ * Advanced-mode options, in order: the best and MP3 presets, then every raw
+ * format by resolution group. Each value is the preset's or format's own id;
+ * a reported size follows the label exactly as in Simple mode.
+ */
+export function advancedOptions(video: Analyzed & Pick<VideoMetadata, "formats">): QualityOption[] {
+  const presets = video.presets
+    .filter((preset) => preset.id === BEST_PRESET_ID || preset.id === MP3_PRESET_ID)
+    .map((preset) => ({
+      value: preset.id,
+      label: presetDisplayLabel(preset, video) + fileSizeSuffix(preset.fileSize),
+    }));
+  const formats = ADVANCED_GROUPS.flatMap((group) =>
+    video.formats
+      .filter((format) => format.resolution === group)
+      .map((format) => ({ value: format.id, label: advancedFormatLabel(group === "audio" ? "Audio" : group, format) })),
+  );
+  return [...presets, ...formats];
+}
+
+function advancedFormatLabel(group: string, format: NormalizedFormat): string {
+  return (
+    `${group} · ${format.container.toUpperCase()}` +
+    (format.fps ? ` ${Math.round(format.fps)}fps` : "") +
+    (format.videoCodec ? ` · ${format.videoCodec}` : "") +
+    (format.audioCodec ? ` / ${format.audioCodec}` : "") +
+    (format.hasVideo && !format.hasAudio ? " · video only" : "") +
+    fileSizeSuffix(format.fileSize)
+  );
 }
 
 /**

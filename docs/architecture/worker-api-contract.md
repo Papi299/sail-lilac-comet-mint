@@ -1145,3 +1145,172 @@ retrying poller) and shows what the Worker answers; it never sends
 short note and the entry removed. Unreachable: "Checking on your download" with
 the usual reconnect / Retry status. Starting over, a new analysis, a new job,
 locking, and a load without private access all clear the entry.
+
+### Browser download history and pre-download sizes (`VIDEOFETCH-DOWNLOAD-HISTORY-CONTROLS-AND-SIZE-UX-001`, revised by `-001B`)
+
+Browser-only: nothing here sends a request, and no Worker, control-plane,
+database or R2 state changes. "This browser" means this browser profile's
+storage for the site; private windows, other profiles and other browsers each
+have their own. Deleting history here never deletes a downloaded file, a
+running job, Worker job records, R2 objects, server logs, backups or the
+browser's own download list.
+
+**Where the history lives.** One IndexedDB record: database
+`videofetch-history` (version 1), object store `state`, key `history`:
+
+```text
+{ format: 1,
+  items:          HistoryItem[]   at most 8, newest first
+  retired:        string[]        fingerprints of jobs that left the list (this generation)
+  retiredEarlier: string[]        the previous generation
+  retiredSince:   number | null } when this generation began (browser clock)
+```
+
+Each entry has a Remove control. "Clear history" asks first ("Clear download
+history?"). Neither touches a downloaded file, a running job, the tab's
+reattachment record, the ready link a page is showing, or anything VideoFetch
+keeps on its servers.
+
+**One transaction per change.** Recording an ended job, Remove, Clear, and
+importing what an older build stored are each ONE readwrite transaction that
+reads the record and writes the next one. IndexedDB runs readwrite
+transactions on the same store one at a time across every tab of the origin;
+each reads what the previous ones committed, and each commits or aborts as a
+whole. So changes made in different tabs take effect one after another, in
+commit order; none is computed from an outdated copy; and an entry's details
+are deleted in the same write that records that its job may not return. A
+change is reported only after its transaction has committed (requested with
+`durability: "strict"`). localStorage was not used for this: its writes are
+atomic per key only, and in Firefox and WebKit a Web Lock around a
+localStorage read-modify-write still lost updates across tabs.
+
+**Order of overlapping changes.** A removal is never undone by a change made
+in another tab running this version while the removed job's fingerprint is kept
+(see "How long fingerprints are kept"; older builds: below). A clear removes every entry stored when it commits, plus the entries
+the page showed; a job recorded after that commit stays. A job still running
+at the clear has no entry and is recorded when it ends.
+
+**What the page reports.**
+
+- *done*: committed — its write left no copy of the details in the record —
+  and the last read of the older builds' key (below) after the commit found none
+  there either: for Remove, that job's (the notice can stay for other jobs');
+  for Clear and "Delete leftover details", those of every job that has left the
+  list (where localStorage does not exist at all, no page of the site can read,
+  write or check an older copy). The tab's reattachment record is not touched
+  (above).
+- *incomplete*: committed (the entry has left the list and is not recorded
+  again while its fingerprint is kept), but an older build's copy of its
+  details (below) could not be
+  deleted, or could not be read right after the commit to check. The section
+  then says "Details of some downloads removed from this list may still be
+  stored in this browser." and offers "Delete leftover details"; a reload keeps
+  saying so until they are deleted (while localStorage can be read: below).
+- *failed*: the transaction did not commit, so nothing changed. A Remove keeps
+  the entry (and a toast says so); the Clear dialog stays open with the reason.
+  Remove, Clear and "Delete leftover details" also fail, changing nothing, while
+  localStorage exists but refuses reads: an older copy could not be checked.
+
+**Fingerprints.** 64-bit FNV-1a of the job id, as 16 hex digits: an equality
+check, not a cryptographic hash and not anonymisation. Someone who already
+holds a job id can test whether it is listed, and the lists' length shows how
+many entries have left. Unlike the id, a fingerprint cannot be used to ask the
+Worker about the job. A job whose fingerprint is kept is never recorded again.
+
+**How long fingerprints are kept.** A fingerprint matters while a tab can
+still be told that its job ended, and while an older build's copy still holds
+its job's details (it keeps that copy from listing the job again). The first
+lasts about an hour at most: the Worker answers a finished job's status
+for at most `FILE_EXPIRATION_MINUTES` (at most 55 minutes) after it ended,
+then `EXPIRED` or `NOT_FOUND`, which is never recorded, and a job is retired
+only after it was recorded. Fingerprints are kept in two generations: a change
+made when the current generation is 24 hours old by this browser's clock
+makes it the earlier one and drops the one before. A rotation therefore drops a
+fingerprint only at a change whose browser time is 24 hours or more after that
+of a change made after it was retired (the rotation that moved it into the
+earlier generation): with a clock that is not changed, 24 hours after it was
+retired at the earliest. One whose job's details an older build's copy still holds
+is kept as long as they are; the count below applies to it while it is in the
+current generation (a rotation moves it to the earlier one, and the rotation
+after that puts it back in the current one, as the newest). Pushed out by the
+count, that copy can list the job again (if it is among the 8 newest by
+completion time). A clock that
+went back (a generation starting in the future) merges the two generations into
+one that starts then, which drops nothing (beyond the count below). Nothing
+rotates while the older key cannot be read, or where localStorage does not
+exist: fingerprints then leave by the count only. Each generation holds at most
+5,000 (oldest out first), so storage stays bounded.
+Only the browser's clock is read, and only against itself. Within the hour
+after a job was retired, its fingerprint can be dropped only if 5,000 or more
+other fingerprints are placed after it (retired; or kept, by a rotation or by a merge
+after the clock went back, because an older build's copy still holds their
+details), or two changes made within that hour
+read browser times 24 hours or more apart: the clock gaining more than 23 hours
+on real time within the hour, in one jump or several (correcting a clock that
+was behind counts). For scale: the control plane accepts at most
+`max(8, floor(RATE_LIMIT / 2))` new jobs a minute (10 at the default) per
+instance; that limit is process-local, so it scales with the number of
+instances.
+
+**Older builds.** Builds before this one keep the history in
+`localStorage["videofetch:history"]` (`HistoryItem[]`). A change or refresh
+that finds that key imports its entries (except jobs already listed or
+retired) and leaves the key alone, so an older tab keeps its own list. Once the
+key holds details of a job that has left the list (removed, cleared or pushed
+out), the change that committed it deletes the key, if it still holds what that
+change read; if an older tab wrote it meanwhile, it is imported and compared
+again, at most twice more (three transactions in all), and a key still changing
+after that is left, the outcome following the last read of it. That deletion is a compare-and-remove in localStorage, which
+has no cross-tab transactions: an older tab's write within the browser's
+cross-tab propagation delay of it can be lost (that tab's newest entry; nothing
+removed comes back). An older build cannot honour removals: an older tab can
+write a removed job back into its key, and, while the job's fingerprint is kept,
+the next refresh or change in a current tab drops it and deletes the key again. After a rollback, an older build
+sees its key as this build last left it, and what it records is imported later.
+The `videofetch:history-removed:v1` and `-evicted:v1` keys of this change's
+first, never-released revision are not read.
+
+**Other tabs.** After a committed change a tab posts `"changed"` (no contents)
+on `BroadcastChannel("videofetch:history")`, and the other tabs re-read. A
+`storage` event for the older key (or a `clear()`) also prompts a re-read, as
+do a `pageshow` from the back/forward cache and the tab being shown again.
+Events never decide what is stored; the transaction does.
+
+**When IndexedDB is unavailable.** If IndexedDB is missing, refuses to open,
+or holds a record of an unknown format (a newer build), the history is
+unavailable: a page loaded in that state shows none, a list already shown
+stays as it is, nothing is recorded, Remove, Clear and "Delete leftover
+details" report failure, and nothing falls back to localStorage. An older
+build's copy is left as it is.
+While localStorage refuses reads, the list is still shown and ended jobs are
+still recorded (nothing is imported and no fingerprint rotates away), but
+whether an older copy holds details of removed jobs cannot be told: a page
+keeps the notice as it showed it, and a page loaded in that state shows none
+until the key can be read again. Where localStorage does not exist at all, no
+page of the site can read or check an older copy.
+
+**Recent links.** `sessionStorage["videofetch:recent-urls"]` holds this tab's
+recently entered links (at most five). "Clear recent links", under the field,
+removes that key only. The typed link and the download history stay.
+
+**Pre-download size.** The format selector shows a preset's or format's
+`fileSize` only when it is a positive whole number of bytes ("Estimated size:
+46 MB", and ` · 46 MB` after an option's label, in Simple and Advanced mode
+alike). Otherwise it shows "Estimated size: unavailable", never a dash or
+0 B. No size is computed, requested or derived in the browser. The value is
+the size the analysis reported (the `fileSize` rules above), not a promise of
+the delivered file's size.
+
+**Simple and Advanced selection.** Simple mode lists the presets; Advanced
+lists the Best and MP3 presets and the raw formats. Both share one choice. A
+choice that the list on screen does not offer (Simple's "Audio only" after
+switching to Advanced, or an Advanced format after switching back) is shown as
+nothing selected: the list's placeholder, "Estimated size: unavailable" and
+Download disabled. It is never sent hidden, and never replaced by another
+option; switching back shows it again. What the selector shows is what the
+request sends. One exception keeps the earlier behaviour: when the list on
+screen has no options at all (in Simple mode, an analysis that reported formats
+but no presets: for example a direct video file in a container other than MP4
+or WebM, analysed by a Worker without FFmpeg; a direct media file normally has
+presets), the choice is kept as before — the first format, shown in the Format
+box and the estimate, and sent.

@@ -1,3 +1,4 @@
+import { sessionStorageOrNull } from "@/lib/active-job-storage";
 import { ERROR_MESSAGES, type ErrorCode } from "@/lib/errors";
 import type { AnalyzeSuccess, VideoMetadata } from "@/types/media";
 import type { JobProgress } from "@/types/job";
@@ -247,6 +248,10 @@ async function readJobForId(res: Response, jobId: string): Promise<PolledJob> {
   return body as PolledJob;
 }
 
+/**
+ * One download-history entry. Storage, recording, removal and clearing live in
+ * `@/lib/download-history`.
+ */
 export type HistoryItem = {
   jobId: string;
   title: string;
@@ -257,45 +262,49 @@ export type HistoryItem = {
   completedAt: number;
 };
 
-const HISTORY_KEY = "videofetch:history";
-const RECENT_KEY = "videofetch:recent-urls";
+/**
+ * Recently entered URLs: this tab's sessionStorage, newest first, at most 5.
+ * A separate collection from the download history; clearing one never touches
+ * the other.
+ */
+export const RECENT_URLS_STORAGE_KEY = "videofetch:recent-urls";
+const RECENT_URLS_LIMIT = 5;
 
-export function loadHistory(): HistoryItem[] {
+/** The stored URLs that can be shown: strings only, one of each, at most 5. Never throws. */
+export function loadRecentUrls(storage: Storage | null = sessionStorageOrNull()): string[] {
+  if (storage === null) return [];
   try {
-    const raw = localStorage.getItem(HISTORY_KEY);
+    const raw = storage.getItem(RECENT_URLS_STORAGE_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw) as HistoryItem[];
-    return Array.isArray(parsed) ? parsed.slice(0, 8) : [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const urls = parsed.filter((url): url is string => typeof url === "string" && url.length > 0);
+    return [...new Set(urls)].slice(0, RECENT_URLS_LIMIT);
   } catch {
     return [];
   }
 }
 
-export function saveHistoryItem(item: HistoryItem) {
-  const next = [item, ...loadHistory().filter((h) => h.jobId !== item.jobId)].slice(0, 8);
+export function rememberUrl(url: string, storage: Storage | null = sessionStorageOrNull()) {
+  if (storage === null) return;
+  const next = [url, ...loadRecentUrls(storage).filter((u) => u !== url)].slice(0, RECENT_URLS_LIMIT);
   try {
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(next));
+    storage.setItem(RECENT_URLS_STORAGE_KEY, JSON.stringify(next));
   } catch {
     // ignore
   }
 }
 
-export function loadRecentUrls(): string[] {
+/**
+ * Forgets this tab's recently entered URLs — that one key and nothing else.
+ * Returns whether storage now holds none.
+ */
+export function clearRecentUrls(storage: Storage | null = sessionStorageOrNull()): boolean {
+  if (storage === null) return false;
   try {
-    const raw = sessionStorage.getItem(RECENT_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as string[];
-    return Array.isArray(parsed) ? parsed.slice(0, 5) : [];
+    storage.removeItem(RECENT_URLS_STORAGE_KEY);
+    return storage.getItem(RECENT_URLS_STORAGE_KEY) === null;
   } catch {
-    return [];
-  }
-}
-
-export function rememberUrl(url: string) {
-  const next = [url, ...loadRecentUrls().filter((u) => u !== url)].slice(0, 5);
-  try {
-    sessionStorage.setItem(RECENT_KEY, JSON.stringify(next));
-  } catch {
-    // ignore
+    return false;
   }
 }
