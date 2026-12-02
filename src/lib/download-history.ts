@@ -79,7 +79,8 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  * within the hour, in one jump or several (correcting a clock that was behind
  * counts). The design record derives both conditions from the code. For a job
  * whose details an older build's copy still holds, the count limit applies at
- * any time: pushed out, the job can be imported from that copy again.
+ * any time: pushed out, the job can be imported from that copy again (it is
+ * listed again if it is among the 8 newest by completion time).
  *
  * Older builds. They read and write `videofetch:history` in localStorage (a
  * plain `HistoryItem[]`). Every change made here first imports that key (its
@@ -88,9 +89,9 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  * job that has left the list (removed, cleared or pushed out): then, once the
  * change has committed, it is deleted if it still holds what the change read.
  * An older tab can still write a job the person removed back into that key (it
- * knows nothing of this record); the next change or refresh in any current tab
- * drops it again and deletes the key, and the page offers to delete such
- * left-over details while they exist (`residue`).
+ * knows nothing of this record); while the job's fingerprint is kept, the next
+ * change or refresh in any current tab drops it again and deletes the key, and
+ * the page offers to delete such left-over details while they exist (`residue`).
  *
  * Failures. IndexedDB missing, refusing to open, or failing a transaction means
  * the change did not happen and is reported as such; nothing falls back to a
@@ -108,12 +109,13 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  * before it is imported (that older tab's newest entry is then lost from the
  * list; nothing removed comes back).
  *
- * "Done" means: after the commit, a read found no copy of the details in the
- * history's storage this site can read in this browser (this record and the
- * older builds' key, which an older tab can write again later: see "Older
- * builds"). The tab's reattachment record (session storage, the job id only)
- * is not touched. Where localStorage does not exist at all (it is disabled),
- * there is no older copy any page of the site could read, write or check.
+ * "Done" means: the change committed, its write left no copy of the details
+ * in this record, and the last read of the older builds' key after the commit
+ * found none there either (an older tab can write that key again later: see
+ * "Older builds"). That is the history's storage in this browser; the tab's
+ * reattachment record (session storage, the job id only) is not touched. Where
+ * localStorage does not exist at all (it is disabled), there is no older copy
+ * any page of the site could read, write or check.
  */
 
 export const HISTORY_DB_NAME = "videofetch-history";
@@ -823,8 +825,9 @@ export type RecordOutcome =
   | { kind: "failed" };
 
 /**
- * Records how `job` ended — once. The page calls this whenever it shows an
- * ended job (see `finishedJobForHistory`), however many times that happens.
+ * Records how `job` ended: once, and not again while it is listed or its
+ * fingerprint is kept. The page calls this whenever it shows an ended job (see
+ * `finishedJobForHistory`), however many times that happens.
  */
 export async function recordFinishedJob(
   job: PolledJob,
@@ -839,11 +842,13 @@ export async function recordFinishedJob(
 
 export type HistoryChangeOutcome =
   /**
-   * Committed, and no copy of the details is left in any storage this site can
-   * read — this browser's only: Worker job records, R2 objects, downloaded
-   * files and the browser's own download list are never touched. For Remove:
-   * that job's details (the notice can stay for other jobs'); for Clear and
-   * "Delete leftover details": those of every job that has left the list.
+   * Committed, its write left no copy of the details in the record, and the
+   * last read of the older builds' key after the commit found none there (see
+   * "Done" above): this browser's history storage only. The tab's reattachment
+   * record, Worker job records, R2 objects, downloaded files and the browser's
+   * own download list are never touched. For Remove: that job's details (the
+   * notice can stay for other jobs'); for Clear and "Delete leftover details":
+   * those of every job that has left the list.
    */
   | { kind: "done"; view: HistoryView & { residue: boolean } }
   /**

@@ -108,12 +108,12 @@ async function recordN(browser: Browser, ns: number[], tab = "setup") {
   }
 }
 
-/** No trace of the job's details — id, title, thumbnail — anywhere the browser keeps data for the site. */
+/** No trace of the job's details — id, title, thumbnail — in IndexedDB or localStorage (all the store can reach). */
 function assertDetailsGone(browser: Browser, n: number) {
   const everything = browser.everything();
-  assert.ok(!everything.includes(id(n)), `job ${n}'s id is stored nowhere`);
-  assert.ok(!everything.includes(`"Clip ${n}"`), `job ${n}'s title is stored nowhere`);
-  assert.ok(!everything.includes(`https://img.example.com/${n}.jpg`), `job ${n}'s thumbnail is stored nowhere`);
+  assert.ok(!everything.includes(id(n)), `job ${n}'s id is in neither IndexedDB nor localStorage`);
+  assert.ok(!everything.includes(`"Clip ${n}"`), `job ${n}'s title is in neither IndexedDB nor localStorage`);
+  assert.ok(!everything.includes(`https://img.example.com/${n}.jpg`), `job ${n}'s thumbnail is in neither IndexedDB nor localStorage`);
 }
 
 const state = (items: HistoryItem[], retired: string[] = [], retiredEarlier: string[] = [], since: number | null = null) =>
@@ -197,7 +197,7 @@ describe("transitions (pure)", () => {
   });
 
   it("a generation 24 h old (browser clock) becomes the earlier one; the one before is dropped", () => {
-    assert.equal(RETIRED_GENERATION_MS, 24 * HOUR, "24 hours: 24 times the longest a fingerprint can matter");
+    assert.equal(RETIRED_GENERATION_MS, 24 * HOUR, "24 hours: 24 times the hour in which a tab can still be told that a retired job ended");
     const s = state([], [historyJobKey(id(2))], [historyJobKey(id(1))], T0);
     const early = apply(s, { kind: "sync" }, [], T0 + RETIRED_GENERATION_MS - 1);
     assert.equal(early.changed, false);
@@ -224,14 +224,14 @@ describe("transitions (pure)", () => {
     assert.deepEqual(restarted.next.retired, [historyJobKey(id(2))]);
   });
 
-  it("a clock set back and then corrected never drops a fingerprint early (review 2)", () => {
+  it("a clock set back after a rotation and then corrected does not drop the earlier generation early (review 2)", () => {
     // Rotation at T0 moved job 1's fingerprint into the earlier generation.
     let s = state([], [], [historyJobKey(id(1))], T0);
     s = apply(s, { kind: "remove", jobId: id(2) }, [], T0 - 3 * RETIRED_GENERATION_MS).next; // the clock is set back 3 days
     s = apply(s, { kind: "sync" }, [], T0 + HOUR).next; // and corrected, one hour after the rotation
     assert.ok(isRetired(s, id(1)) && isRetired(s, id(2)), "both kept after the correction");
     s = apply(s, { kind: "sync" }, [], T0 + RETIRED_GENERATION_MS).next;
-    assert.ok(isRetired(s, id(1)) && isRetired(s, id(2)), "24 h after job 1's rotation: kept longer, never shorter");
+    assert.ok(isRetired(s, id(1)) && isRetired(s, id(2)), "24 h after job 1's rotation: both still kept");
     s = apply(s, { kind: "sync" }, [], T0 + HOUR + RETIRED_GENERATION_MS).next;
     assert.ok(!isRetired(s, id(1)) && !isRetired(s, id(2)), "dropped 24 h (by the clock) after the correction's rotation");
   });
@@ -313,7 +313,7 @@ describe("transitions (pure)", () => {
     assert.ok(early > 0, "the clock moves made early drops happen (each under a documented condition)");
   });
 
-  it("every fingerprint is kept at least 24 h of browser time, whatever the changes in between (property)", () => {
+  it("removals only, the clock moving forward: every fingerprint is kept at least 24 h of browser time (property)", () => {
     let seed = 42;
     const random = () => {
       seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
@@ -456,7 +456,7 @@ describe("the store, one tab", () => {
     assert.ok(writes.length > 0 && writes.every((line) => line.includes(" strict ")), "every change asks for strict durability");
   });
 
-  it("touches no other key, never calls localStorage.clear(), and holds no session data", async () => {
+  it("touches no other key and never calls localStorage.clear(); its only localStorage write deletes the older key", async () => {
     const browser = new Browser();
     browser.local.map.set("videofetch:theme", "dark");
     browser.local.map.set("other-app", "x");
@@ -539,7 +539,7 @@ describe("B01: a change is reported done only when the details are gone", () => 
     assert.deepEqual(after.kind === "ok" ? after.view : null, { items: [entry(2)], residue: false });
   });
 
-  it("clear with an undeletable older copy is 'incomplete'; the list is empty and nothing returns", async () => {
+  it("clear with an undeletable older copy is 'incomplete'; the list is empty and the job is suppressed while its fingerprint is kept", async () => {
     const browser = new Browser();
     browser.seedLegacy([entry(1)]);
     browser.local.failRemove = true;
@@ -941,7 +941,7 @@ describe("B02: changes from several tabs do not undo each other", () => {
     }
   });
 
-  it("an old tab showing a removed job again (reload, reattachment, late status) cannot bring it back", async () => {
+  it("an old tab showing a removed job again (reload, reattachment, late status) does not bring it back while its fingerprint is kept", async () => {
     const browser = new Browser();
     await recordN(browser, [1, 2]);
     await clearHistory([], browser.tab("A"));

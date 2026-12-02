@@ -272,7 +272,7 @@ class Page {
         this.poller = startStatusPollSession(target, this.dispatch, (id, signal) => getJobStatus(id, { signal }), this.clock);
       }
     }
-    // The route's own recorder: once per job, never written back (download-history).
+    // The route's own recorder: once per job; not written back while its fingerprint is kept (download-history).
     const finished = finishedJobForHistory(this.state);
     if (finished && finished !== this.lastFinished) void recordFinishedJob(finished, null, this.clock.now(), this.history.env);
     this.lastFinished = finished;

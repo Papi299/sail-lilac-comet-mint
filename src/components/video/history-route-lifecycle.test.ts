@@ -659,8 +659,8 @@ const recordJson = () => JSON.stringify(idb.committed(HISTORY_DB_NAME, HISTORY_S
 /** No trace of a job's details in the history storage — the record and localStorage, raw. */
 function assertDetailsGone(jobId: string, title: string): void {
   const everything = idb.dump() + "\n" + browserLocal.contents();
-  assert.ok(!everything.includes(jobId), `${title}: its job id is stored nowhere`);
-  assert.ok(!everything.includes(`"${title}"`), `${title}: its title is stored nowhere`);
+  assert.ok(!everything.includes(jobId), `${title}: its job id is in neither the record nor localStorage`);
+  assert.ok(!everything.includes(`"${title}"`), `${title}: its title is in neither the record nor localStorage`);
 }
 
 const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -1856,7 +1856,7 @@ describe("other tabs", () => {
     await flush();
     assert.deepEqual(shownHistory(stale), ["Title a1", "Title b2", "Title c3"], "this tab missed it");
     await click(stale, removeButton(stale, "Title c3"));
-    assert.deepEqual(storedIds(), [Y], "the change read the stored record, not this tab's copy: X stays removed");
+    assert.deepEqual(storedIds(), [Y], "the change read the stored record, not this tab's copy: X is not listed");
     assert.deepEqual(shownHistory(stale), ["Title b2"]);
   });
 

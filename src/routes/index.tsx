@@ -193,11 +193,11 @@ function Downloader() {
   const finishedJob = finishedJobForHistory(state);
   useEffect(() => {
     if (!finishedJob) return;
-    // Once per job, in any tab. LD-4b: a reload that finds an ended job shows
-    // it again, so this runs again for it — and so does a duplicated or
-    // restored tab, a Retry status, or React running effects twice. The
-    // transaction writes nothing for a job that is listed already, or whose
-    // entry the person removed or cleared (or the limit pushed out).
+    // Recorded once per job in any tab, and not again while it is listed or its
+    // fingerprint is kept (see download-history). LD-4b: a reload that finds an
+    // ended job shows it again, so this runs again for it — and so does a
+    // duplicated or restored tab, a Retry status, or React running effects
+    // twice; the transaction writes nothing for those.
     const request = nextHistoryRequest();
     void recordFinishedJob(finishedJob, videoRef.current, Date.now()).then((outcome) => {
       if (outcome.kind !== "failed") showHistory(request, outcome.view);

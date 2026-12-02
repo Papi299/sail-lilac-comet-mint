@@ -1192,9 +1192,9 @@ at the clear has no entry and is recorded when it ends.
 
 **What the page reports.**
 
-- *done*: committed, and a read after the commit found no copy of the details
-  in the history's storage this site can read (the record and the older builds'
-  key, below) — for Remove, that job's (the notice can stay for other jobs');
+- *done*: committed — its write left no copy of the details in the record —
+  and the last read of the older builds' key (below) after the commit found none
+  there either: for Remove, that job's (the notice can stay for other jobs');
   for Clear and "Delete leftover details", those of every job that has left the
   list (where localStorage does not exist at all, no page of the site can read,
   write or check an older copy). The tab's reattachment record is not touched
@@ -1261,8 +1261,8 @@ after that is left, the outcome following the last read of it. That deletion is 
 has no cross-tab transactions: an older tab's write within the browser's
 cross-tab propagation delay of it can be lost (that tab's newest entry; nothing
 removed comes back). An older build cannot honour removals: an older tab can
-write a removed job back into its key, and the next refresh or change in a
-current tab drops it and deletes the key again. After a rollback, an older build
+write a removed job back into its key, and, while the job's fingerprint is kept,
+the next refresh or change in a current tab drops it and deletes the key again. After a rollback, an older build
 sees its key as this build last left it, and what it records is imported later.
 The `videofetch:history-removed:v1` and `-evicted:v1` keys of this change's
 first, never-released revision are not read.
