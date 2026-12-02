@@ -1087,7 +1087,7 @@ describe("a removed entry does not come back through the page's own paths while 
 });
 
 describe("answers that arrive after the person acted", () => {
-  it("a terminal status already in flight when the entry was removed does not bring it back", async () => {
+  it("a terminal status already in flight when the entry was removed does not bring it back while its fingerprint is kept", async () => {
     storeHistory([entryFor(X), entryFor(Y)]);
     rememberJob(X);
     const status = holdStatus(X);
@@ -1105,7 +1105,7 @@ describe("answers that arrive after the person acted", () => {
     assert.deepEqual(shownHistory(page), ["Title b2"]);
   });
 
-  it("an answer in flight when another tab cleared the history: a job already recorded stays cleared", async () => {
+  it("an answer in flight when another tab cleared the history: a job already recorded stays cleared while its fingerprint is kept", async () => {
     storeHistory([entryFor(X)]);
     rememberJob(X);
     const status = holdStatus(X);
@@ -1869,7 +1869,7 @@ describe("other tabs", () => {
     assert.deepEqual(shownHistory(page), ["Title c3"]);
   });
 
-  it("an older version's tab: what it records is imported; a removed job it writes back is dropped and deleted", async () => {
+  it("an older version's tab: what it records is imported; a removed job it writes back is dropped and deleted while its fingerprint is kept", async () => {
     storeHistory([entryFor(X), entryFor(Y)]);
     const page = await loadPage();
     browserLocal.setItem(LEGACY_HISTORY_STORAGE_KEY, JSON.stringify([entryFor(Z), entryFor(X), entryFor(Y)]));

@@ -78,9 +78,12 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  * hours or more apart — the clock gaining more than 23 hours on real time
  * within the hour, in one jump or several (correcting a clock that was behind
  * counts). The design record derives both conditions from the code. For a job
- * whose details an older build's copy still holds, the count limit applies at
- * any time: pushed out, the job can be imported from that copy again (it is
- * listed again if it is among the 8 newest by completion time).
+ * whose details an older build's copy still holds, the count limit applies
+ * whenever its fingerprint is in the current generation, at any age: a
+ * rotation moves it to the earlier one, and the rotation after that places it
+ * in the current one again, as the newest. Pushed out, the job can be imported
+ * from that copy again (it is listed again if it is among the 8 newest by
+ * completion time).
  *
  * Older builds. They read and write `videofetch:history` in localStorage (a
  * plain `HistoryItem[]`). Every change made here first imports that key (its
@@ -310,8 +313,9 @@ function unique(values: string[]): string[] {
  * early; and waiting for the clock to catch up would keep fingerprints for as
  * long as the clock had been ahead. An unreadable start begins counting now. A
  * job whose details an older build still holds (`legacy`) stays retired
- * whatever its age (the count limit still applies): dropping it would let the
- * next import list the job again.
+ * whatever its age (the count limit still applies while it is in the current
+ * generation): dropping it would let the next import bring the job back
+ * (listed if it is among the 8 newest by completion time).
  */
 function rotated(state: StoredHistory, legacy: readonly HistoryItem[], now: number): StoredHistory {
   if (!Number.isFinite(now)) return state;
@@ -387,7 +391,8 @@ export function applyHistoryMutation(
   now: number,
 ): MutationResult {
   // `legacy` null: the older builds' key could not be read. Nothing is then
-  // imported, and no fingerprint is dropped (one might still guard details there).
+  // imported and nothing rotates away (one might still guard details there);
+  // the count limit still applies.
   // Entries beyond the limit (imported, or in a record written by hand) leave like any pushed-out entry.
   const base = legacy === null ? capped(state, now) : capped(importLegacy(rotated(state, legacy, now), legacy), now);
   let next = base;

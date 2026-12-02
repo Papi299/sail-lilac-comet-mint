@@ -197,7 +197,9 @@ function Downloader() {
     // fingerprint is kept (see download-history). LD-4b: a reload that finds an
     // ended job shows it again, so this runs again for it — and so does a
     // duplicated or restored tab, a Retry status, or React running effects
-    // twice; the transaction writes nothing for those.
+    // twice. For those the transaction records nothing while the job is listed
+    // or its fingerprint is kept (it may still write a rotation of the
+    // fingerprint generations or an import).
     const request = nextHistoryRequest();
     void recordFinishedJob(finishedJob, videoRef.current, Date.now()).then((outcome) => {
       if (outcome.kind !== "failed") showHistory(request, outcome.view);

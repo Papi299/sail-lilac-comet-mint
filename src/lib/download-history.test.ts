@@ -207,7 +207,7 @@ describe("transitions (pure)", () => {
     assert.equal(rotated.next.retiredSince, T0 + RETIRED_GENERATION_MS);
   });
 
-  it("a clock that went back merges both generations into one starting then: nothing is dropped, and that clock runs the rest (review 3)", () => {
+  it("a clock that went back merges both generations into one starting then: nothing is dropped beyond the count limit, and that clock runs the rest (review 3)", () => {
     const s = state([], [historyJobKey(id(2))], [historyJobKey(id(1))], T0);
     const back = apply(s, { kind: "sync" }, [], T0 - 10 * RETIRED_GENERATION_MS);
     assert.deepEqual(back.next.retired, [historyJobKey(id(2)), historyJobKey(id(1))], "one generation, newest first");
@@ -313,7 +313,7 @@ describe("transitions (pure)", () => {
     assert.ok(early > 0, "the clock moves made early drops happen (each under a documented condition)");
   });
 
-  it("removals only, the clock moving forward: every fingerprint is kept at least 24 h of browser time (property)", () => {
+  it("removals only (60 a run, far below the count limit), the clock moving forward: every fingerprint is kept at least 24 h of browser time (property)", () => {
     let seed = 42;
     const random = () => {
       seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
@@ -372,7 +372,7 @@ describe("transitions (pure)", () => {
     }
   });
 
-  it("the count limit applies to a job whose details an older copy holds: pushed out, that copy lists it again (review 4)", () => {
+  it("the count limit applies to a job whose details an older copy holds: pushed out, it is imported from that copy again (listed here: nothing newer is listed) (review 4)", () => {
     let s = apply(state([entry(1)]), { kind: "remove", jobId: id(1) }, [entry(1)]).next;
     assert.ok(isRetired(s, id(1)));
     const shown = Array.from({ length: RETIRED_GENERATION_LIMIT }, (_, i) => id(10_000 + i));
@@ -395,7 +395,7 @@ describe("transitions (pure)", () => {
     assert.ok(!isRetired(goneLater, id(1)), "dropped once the details are gone and two generations have passed");
   });
 
-  it("while the older builds' key cannot be read, nothing is imported and no fingerprint is dropped (pure)", () => {
+  it("while the older builds' key cannot be read, nothing is imported and no fingerprint rotates away (pure)", () => {
     const s = state([entry(2)], [historyJobKey(id(9))], [historyJobKey(id(1))], T0);
     const result = applyHistoryMutation(s, null, { kind: "record", entry: entry(3) }, T0 + 5 * RETIRED_GENERATION_MS);
     assert.equal(result.decision, "recorded");
@@ -456,7 +456,7 @@ describe("the store, one tab", () => {
     assert.ok(writes.length > 0 && writes.every((line) => line.includes(" strict ")), "every change asks for strict durability");
   });
 
-  it("touches no other key and never calls localStorage.clear(); its only localStorage write deletes the older key", async () => {
+  it("touches no other key and never calls localStorage.clear(); it writes no localStorage key but the older one", async () => {
     const browser = new Browser();
     browser.local.map.set("videofetch:theme", "dark");
     browser.local.map.set("other-app", "x");
@@ -472,7 +472,7 @@ describe("the store, one tab", () => {
     assert.deepEqual(
       browser.local.writes.filter((w) => !w.endsWith(LEGACY_HISTORY_STORAGE_KEY)),
       [],
-      "the only localStorage write is deleting the older builds' key",
+      "no localStorage key but the older builds' one is written",
     );
   });
 });
@@ -1121,7 +1121,7 @@ describe("older builds' localStorage key", () => {
     assert.deepEqual(browser.listed(), [id(2), id(1)]);
   });
 
-  it("an older tab writing a removed job back: dropped at the next refresh, its details deleted", async () => {
+  it("an older tab writing a removed job back: dropped at the next refresh while its fingerprint is kept, its details deleted", async () => {
     const browser = new Browser();
     await recordN(browser, [1, 2]);
     await removeHistoryItem(id(1), browser.tab());
