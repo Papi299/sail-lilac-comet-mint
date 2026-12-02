@@ -20,7 +20,8 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  *
  * Why IndexedDB, and why one record. Every change — recording a finished job,
  * Remove, Clear, importing what an older build stored — is ONE readwrite
- * transaction that reads the record and writes the new one. IndexedDB runs
+ * transaction that reads the record and writes the new one if it differs.
+ * IndexedDB runs
  * readwrite transactions on the same store one at a time, across every tab and
  * window of the origin, and each one reads what the previous one committed; a
  * transaction either commits completely or not at all. So the changes of all
@@ -41,10 +42,11 @@ import { historyEntryForJob } from "@/lib/downloader-state";
  * Lifecycle of one job's outcome:
  *   1. first observed ending (any tab) -> written once, at the top;
  *   2. observed again (reload, reattachment, another tab, a repeated status,
- *      double effects) -> nothing is written;
+ *      double effects) -> not recorded again (the same change may still write
+ *      a rotation of the fingerprint generations or an import);
  *   3. removed, cleared or pushed out -> in the same write its entry is deleted
  *      and its fingerprint retired;
- *   4. observed again after 3 -> nothing is written while its fingerprint is
+ *   4. observed again after 3 -> not recorded again while its fingerprint is
  *      kept (see "How long a fingerprint is kept" below).
  * A job still running when the history is cleared has no entry and no
  * fingerprint, so it is recorded when it ends — after the clear.

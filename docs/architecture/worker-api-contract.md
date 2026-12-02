@@ -1230,8 +1230,11 @@ fingerprint only at a change whose browser time is 24 hours or more after that
 of a change made after it was retired (the rotation that moved it into the
 earlier generation): with a clock that is not changed, 24 hours after it was
 retired at the earliest. One whose job's details an older build's copy still holds
-is kept as long as they are, within the count below (pushed out by it, that copy
-can list the job again). A clock that
+is kept as long as they are; the count below applies to it while it is in the
+current generation (a rotation moves it to the earlier one, and the rotation
+after that puts it back in the current one, as the newest). Pushed out by the
+count, that copy can list the job again (if it is among the 8 newest by
+completion time). A clock that
 went back (a generation starting in the future) merges the two generations into
 one that starts then, which drops nothing (beyond the count below). Nothing
 rotates while the older key cannot be read, or where localStorage does not
