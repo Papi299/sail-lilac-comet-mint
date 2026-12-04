@@ -2861,6 +2861,12 @@ describe("Stage A admission requires the current runtime pin (LD-3e)", () => {
   const PIN = EXPECTED_RUNTIME.ytdlpVersion;
   /** The upstream pin every image built before LD-3e reports, and the one earlier Stage A records were graded under. */
   const RETIRED = "2026.08.19";
+  /**
+   * The unpatched upstream release the current pin is built from ("2026.11.23" while the pin is
+   * "2026.11.23+videofetch.ld3e1"). Near misses are derived from it, not from RETIRED, so they stay near misses (proper
+   * prefixes of the pin) whenever the pin moves; N0 asserts that they are.
+   */
+  const UPSTREAM_OF_PIN = PIN.split("+")[0];
   const RUNTIME_CHECK = "runtime.ytdlp-version";
   /** An earlier, unpatched deployment kept for rollback (synthetic identities). */
   const ROLLBACK_SHA = "3".repeat(40);
@@ -2989,6 +2995,20 @@ describe("Stage A admission requires the current runtime pin (LD-3e)", () => {
     assert.equal(loaded.binding, undefined, "it authorizes nothing");
   });
 
+  it("N0. the near misses below are built from the current pin, so they stay near misses when it moves", () => {
+    // VIDEOFETCH-YTDLP-CONTROLLED-RUNTIME-UPGRADE-AND-COMPATIBILITY-ASSESSMENT-001: moving the pin left every
+    // RETIRED-based "near miss" far from the new pin, so a prefix-tolerant comparison would have passed the suite.
+    assert.match(PIN, /^\d{4}\.\d{2}\.\d{2}(\.\d+)?\+videofetch\.ld3e\d+$/, "precondition: a patched identity");
+    for (const near of [UPSTREAM_OF_PIN, `${UPSTREAM_OF_PIN}+videofetch`, PIN.slice(0, -1)]) {
+      assert.notEqual(near, PIN);
+      assert.ok(PIN.startsWith(near), `${near} is a proper prefix of ${PIN}`);
+    }
+    const expected = `yt-dlp is exactly ${PIN}`;
+    for (const near of [UPSTREAM_OF_PIN, `${UPSTREAM_OF_PIN}+videofetch`]) {
+      assert.ok(expected.startsWith(`yt-dlp is exactly ${near}`), `the grade under ${near} is a proper prefix of the current grade`);
+    }
+  });
+
   it("N2. G2: a record bound to the patched deployment but stating the retired runtime is refused", async () => {
     for (const [what, gradedUnder] of [
       ["measured and graded under the retired pin", RETIRED],
@@ -3025,6 +3045,24 @@ describe("Stage A admission requires the current runtime pin (LD-3e)", () => {
       const loaded = await admit(record);
       assert.equal(loaded.ok, false, what);
       assert.match(loaded.reason, literally(`measured yt-dlp "${PREVIOUS}", not the current runtime pin ${PIN}`), what);
+      assert.equal(loaded.binding, undefined, "it authorizes nothing");
+    }
+  });
+
+  it("N2d. a record measured as the unpatched upstream of the current pin (no chunk correction) is refused", async () => {
+    for (const [what, gradedUnder] of [
+      ["measured and graded under the unpatched upstream of the pin", UPSTREAM_OF_PIN],
+      ["measured under the unpatched upstream of the pin, graded under the pin", PIN],
+    ]) {
+      const record = stageARecord({ measuredVersion: UPSTREAM_OF_PIN, gradedUnder });
+      assert.equal(
+        verifyRecord(record, KEY, { runId: RUN.runId, expectedSha: SHA, runningImageId: IMAGE_ID }).ok,
+        true,
+        `${what}: precondition: authentic, this run, this source, this image`,
+      );
+      const loaded = await admit(record);
+      assert.equal(loaded.ok, false, what);
+      assert.match(loaded.reason, literally(`measured yt-dlp "${UPSTREAM_OF_PIN}", not the current runtime pin ${PIN}`), what);
       assert.equal(loaded.binding, undefined, "it authorizes nothing");
     }
   });
@@ -3092,6 +3130,11 @@ describe("Stage A admission requires the current runtime pin (LD-3e)", () => {
       `${RETIRED}+videofetch.ld3e2`,
       `${RETIRED}+videofetch`,
       `${RETIRED}.1`,
+      UPSTREAM_OF_PIN,
+      `${UPSTREAM_OF_PIN}+videofetch`,
+      `${UPSTREAM_OF_PIN}+videofetch.ld3e2`,
+      `${UPSTREAM_OF_PIN}.1`,
+      PIN.slice(0, -1),
     ]) {
       const loaded = await admit(stageARecord({ measuredVersion: version }));
       assert.equal(loaded.ok, false, stated(version));
@@ -3124,7 +3167,14 @@ describe("Stage A admission requires the current runtime pin (LD-3e)", () => {
   });
 
   it("N6. a current measured version graded under another pin, or graded in other words, is refused", async () => {
-    for (const other of [RETIRED, `${RETIRED}+videofetch.ld3e2`, `${PIN} `]) {
+    for (const other of [
+      RETIRED,
+      `${RETIRED}+videofetch.ld3e2`,
+      `${PIN} `,
+      UPSTREAM_OF_PIN,
+      `${UPSTREAM_OF_PIN}+videofetch`,
+      `${UPSTREAM_OF_PIN}+videofetch.ld3e2`,
+    ]) {
       const record = stageARecord({ gradedUnder: other });
       assert.equal(record.runtime.ytdlpVersion, PIN, `${stated(other)}: precondition: the measured version is current`);
       const loaded = await admit(record);
@@ -3252,6 +3302,8 @@ describe("Stage A admission requires the current runtime pin (LD-3e)", () => {
         ["no runtime", stageARecord({ edit: (r) => { delete r.runtime; } }), SHA],
         ["no grade", stageARecord({ edit: (r) => { r.checks = r.checks.filter((entry) => entry.id !== RUNTIME_CHECK); } }), SHA],
         ["graded under another pin", stageARecord({ gradedUnder: RETIRED }), SHA],
+        ["G2 unpatched upstream of the pin", stageARecord({ measuredVersion: UPSTREAM_OF_PIN, gradedUnder: PIN }), SHA],
+        ["graded under the unpatched upstream of the pin", stageARecord({ gradedUnder: UPSTREAM_OF_PIN }), SHA],
         ["optional grade", stageARecord({ edit: (r) => { gradeOf(r).required = false; } }), SHA],
         ["duplicated grade", stageARecord({ edit: (r) => { r.checks.push({ ...gradeOf(r) }); } }), SHA],
       ];

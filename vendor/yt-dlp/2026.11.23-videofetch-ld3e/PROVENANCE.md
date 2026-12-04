@@ -90,9 +90,10 @@ directory or umask. The assessment reproduced it on macOS (Python 3.15.2) and in
 
 ## Python
 
-yt-dlp 2026.11.23 refuses to start on Python older than 3.11 (`yt_dlp/__init__.py`; 2026.08.19 accepted 3.10). The
-Worker image's interpreter is Debian's Python 3.11.2, and `YTDLP_RUNTIME.minPythonVersion` is `3.11`, the same floor, so
-the runtime probe refuses an interpreter that this release would refuse itself.
+yt-dlp 2026.11.23 refuses to start on Python older than 3.11 (`yt_dlp/__init__.py` raises `ImportError`; 2026.08.19
+accepted 3.10). The Worker image's interpreter is Debian's Python 3.11.2. `YTDLP_RUNTIME.minPythonVersion` records the
+same floor, `3.11`, and only tests assert it: the runtime probe does not read it. An older interpreter is still refused,
+because yt-dlp's own `ImportError` makes `--version` exit non-zero, which the probe reports as `process_error`.
 
 ## Licence
 

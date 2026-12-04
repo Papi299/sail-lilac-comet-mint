@@ -63,7 +63,7 @@ RUN apt-get update \
 # unchanged: the upstream member is byte-identical in 2026.08.19 and 2026.11.23)
 # and yt_dlp/version.py (the distinct identity `2026.11.23+videofetch.ld3e1`).
 # (VIDEOFETCH-YTDLP-CONTROLLED-RUNTIME-UPGRADE-AND-COMPATIBILITY-ASSESSMENT-001;
-# vendor/yt-dlp/2026.08.19-videofetch-ld3e/ is the retained, never-built
+# vendor/yt-dlp/2026.08.19-videofetch-ld3e/ is the retained, no longer built
 # provenance of the previous runtime, 2026.08.19+videofetch.ld3e1.) The
 # builder runs with NO network, verifies every input and its own output, and
 # refuses to write anything else; the result's SHA-256 is checked once more

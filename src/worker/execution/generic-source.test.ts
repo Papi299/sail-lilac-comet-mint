@@ -217,10 +217,14 @@ describe("generic source: protocol policy (§16)", () => {
     // two replacements onto upstream 2026.11.23. Against 2026.08.19, the
     // members the selection depends on are byte-identical
     // (`downloader/__init__.py`, `dash.py`, `hls.py`, `common.py`, `http.py`
-    // before replacement) except `downloader/fragment.py`, whose ONE change is
-    // inside its `os.name == 'nt'` branch (`concurrent.futures.TimeoutError`
-    // -> `TimeoutError`, the same class on Python 3.11) and so never runs in
-    // this Linux image. `options.py` is byte-identical. The selection was
+    // before replacement) except three, none in a path this image selects:
+    // `downloader/fragment.py`, whose ONE change is inside its
+    // `os.name == 'nt'` branch (`concurrent.futures.TimeoutError` ->
+    // `TimeoutError`, the same class on Python 3.11) and so never runs in this
+    // Linux image; `downloader/external.py`, where only `CurlFD._call_process`
+    // changed (`>` -> `>=` in a curl version test) and `FFmpegFD` did not; and
+    // `downloader/ism.py`, where only `write_piff_header` changed (the
+    // Smooth Streaming codec data). `options.py` is byte-identical. The selection was
     // re-proven against the forward-ported artifact by
     // `ytdlp-dash-downloader-contract.server.test.ts` (13/13, in the Worker
     // image's Debian Python 3.11.2) before this restatement.

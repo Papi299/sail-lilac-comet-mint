@@ -23,8 +23,9 @@ import { parseYtdlpVersion, YTDLP_RUNTIME } from "./ytdlp-runtime.server.ts";
  *
  * The previous runtime's directory, `vendor/yt-dlp/2026.08.19-videofetch-ld3e/`,
  * is RETAINED as provenance (it reproduces `2026.08.19+videofetch.ld3e1`, the
- * runtime of every image before this change) and is pinned below file by file:
- * it must never change and no build may read it.
+ * runtime of every image built from LD-3e source before this change; images
+ * built before LD-3e report the unpatched upstream `2026.08.19`) and is pinned
+ * below file by file: it must never change and no build may read it any more.
  *
  * The last suite runs the builder itself. It needs the upstream asset and a
  * Python 3.9+ interpreter, so it runs only when
@@ -35,7 +36,7 @@ import { parseYtdlpVersion, YTDLP_RUNTIME } from "./ytdlp-runtime.server.ts";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const PATCH_DIR = "vendor/yt-dlp/2026.11.23-videofetch-ld3e";
-/** The retained provenance of the previous runtime; never built, never changed. */
+/** The retained provenance of the previous runtime: no longer built, never changed. */
 const HISTORICAL_DIR = "vendor/yt-dlp/2026.08.19-videofetch-ld3e";
 const HISTORICAL_FILES: Record<string, string> = {
   "LICENSE": "7e12e5df4bae12cb21581ba157ced20e1986a0508dd10d0e8a4ab9a4cf94e85c",
@@ -76,6 +77,47 @@ type Manifest = {
   review: { supersedes: { identity: string; sha256: string; directory: string } };
 };
 const manifest = (): Manifest => JSON.parse(readFileSync(at("PATCH-MANIFEST.json"), "utf8")) as Manifest;
+
+
+/**
+ * The build-context sources of Dockerfile.worker: every path a COPY or ADD without `--from` reads from the context
+ * (URLs excluded), and every RUN bind mount's `source` that names no other stage. Comments are dropped and `\`
+ * continuations joined first, as Docker's parser does.
+ */
+function contextSources(dockerfile: string): string[] {
+  const logical: string[] = [];
+  let buffer = "";
+  for (const raw of dockerfile.split("\n")) {
+    const line = raw.replace(/\r$/, "");
+    if (/^\s*#/.test(line)) continue;
+    if (/\\\s*$/.test(line)) {
+      buffer += line.replace(/\\\s*$/, " ");
+      continue;
+    }
+    buffer += line;
+    if (buffer.trim()) logical.push(buffer.trim());
+    buffer = "";
+  }
+  if (buffer.trim()) logical.push(buffer.trim());
+  const sources: string[] = [];
+  for (const entry of logical) {
+    const [directive = "", ...words] = entry.split(/\s+/);
+    const d = directive.toUpperCase();
+    if (d === "COPY" || d === "ADD") {
+      const flags = words.filter((w) => w.startsWith("--"));
+      if (flags.some((f) => /^--from=/i.test(f))) continue;
+      assert.equal(words.some((w) => w.startsWith("[")), false, `${entry}: the exec form is not used here`);
+      const paths = words.filter((w) => !w.startsWith("--"));
+      sources.push(...paths.slice(0, -1).filter((p) => !/^[a-z][a-z0-9+.-]*:\/\//i.test(p)));
+    } else if (d === "RUN") {
+      for (const mount of words.filter((w) => /^--mount=/i.test(w))) {
+        const opts = Object.fromEntries(mount.slice("--mount=".length).split(",").map((kv) => kv.split("=") as [string, string]));
+        if ((opts.type ?? "bind") === "bind" && !opts.from) sources.push(opts.source ?? opts.src ?? ".");
+      }
+    }
+  }
+  return sources;
+}
 
 describe("LD-3e vendored patch: exact source identity", () => {
   it("vendors the reviewed http.py, byte for byte", () => {
@@ -151,7 +193,21 @@ describe("LD-3e vendored patch: exact source identity", () => {
     assert.equal(HISTORICAL_FILES["yt_dlp/downloader/http.py"], HTTP_PY.sha256);
     const dockerfile = readFileSync(join(ROOT, "Dockerfile.worker"), "utf8");
     assert.equal(dockerfile.includes(`COPY ${HISTORICAL_DIR}/`), false, "the retained directory is never a build input");
-    assert.equal((dockerfile.match(/^COPY vendor\//gm) ?? []).length, 1, "exactly one vendored directory is copied");
+    // Every build-context source of every stage, read from the logical instructions: a COPY or ADD of the retained
+    // directory, of one of its parents ("vendor", ".", ...) or through a wildcard would put it in an image.
+    const sources = contextSources(dockerfile);
+    assert.ok(sources.length > 0, "precondition: the Dockerfile copies from its build context");
+    for (const source of sources) {
+      const s = source.replace(/^\.\//, "").replace(/\/+$/, "");
+      assert.equal(/[*?[]/.test(s), false, `${source}: a build-context source is a literal path`);
+      assert.equal(s === "" || s === "." || `${HISTORICAL_DIR}/`.startsWith(`${s}/`), false, `${source}: copies the retained directory`);
+      assert.equal(s.startsWith(`${HISTORICAL_DIR}/`), false, `${source}: copies from the retained directory`);
+    }
+    assert.deepEqual(
+      sources.filter((source) => source.replace(/^\.\//, "").startsWith("vendor")),
+      [`${PATCH_DIR}/`],
+      "exactly one vendored directory is copied: the current one",
+    );
   });
 
   it("protects the vendored bytes from line-ending conversion", () => {

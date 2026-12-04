@@ -60,14 +60,20 @@ import { runProcess, type RunResult } from "../../services/processing/process-ru
  * in `vendor/yt-dlp/2026.08.19-videofetch-ld3e/`, which no build reads.
  *
  * Comments across the Worker that cite "yt-dlp 2026.08.19" behaviour name the
- * release that behaviour was verified against. The upstream members they read
- * are byte-identical in 2026.11.23: `options.py`, `postprocessor/ffmpeg.py`,
+ * release that behaviour was verified against. The upstream code those comments
+ * were checked to read is unchanged in 2026.11.23, compared member by member
+ * and, inside changed members, definition by definition: `options.py`,
+ * `postprocessor/ffmpeg.py`, `extractor/generic.py` and
  * `downloader/{__init__,common,dash,hls,http}.py` (`http.py` before its
- * replacement), `RetryManager` in `utils/_utils.py`, the MPD and M3U8 parsers
- * in `extractor/common.py`, and in `YoutubeDL.py` `_build_format_filter` and
- * `build_format_selector` (whose ONE change tests `tokenize.ENCODING` directly
- * instead of through `getattr`, the same value on Python 3.11). The one change
- * in `downloader/fragment.py` is inside its `os.name == 'nt'` branch.
+ * replacement) are byte-identical, and these definitions are AST-equal:
+ * `RetryManager` and `FormatSorter._fill_sorting_fields` in `utils/_utils.py`,
+ * the MPD and M3U8 parsers, `_parse_html5_media_entries` and
+ * `InfoExtractor.RetryManager` in `extractor/common.py`, and `process_info` and
+ * `_build_format_filter` in `YoutubeDL.py`. Two cited definitions did change,
+ * without effect here: `build_format_selector`'s ONE change tests
+ * `tokenize.ENCODING` directly instead of through `getattr` (the same value on
+ * Python 3.11), and `downloader/fragment.py`'s one change is inside its
+ * `os.name == 'nt'` branch.
  */
 export const YTDLP_RUNTIME = Object.freeze({
   /**

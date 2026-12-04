@@ -1475,7 +1475,7 @@ as of `PHASE-10C1-YTDLP-RUNTIME-FOUNDATION-001`.*
 | Property | Value |
 | :--- | :--- |
 | yt-dlp release | `2026.11.23` (exact, immutable release tag) since the runtime upgrade (see below); `2026.08.19` before it |
-| Installed identity | `2026.11.23+videofetch.ld3e1` since the runtime upgrade; `2026.08.19+videofetch.ld3e1` since the LD-3e source change (see below) and in every image built before the upgrade. `--version` prints it and the probe requires it exactly |
+| Installed identity | `2026.11.23+videofetch.ld3e1` since the runtime upgrade; `2026.08.19+videofetch.ld3e1` in every image built from LD-3e source before the upgrade (see below; images built before LD-3e report the unpatched `2026.08.19`). `--version` prints it and the probe requires it exactly |
 | Artifact | The official **platform-independent Unix zipimport executable** — the release's bare `yt-dlp` asset — with two archive members replaced at image-build time (LD-3e) |
 | SHA-256 | Upstream asset: pinned in `Dockerfile.worker` via `ADD --checksum` and verified at build time. Installed artifact: `ea103104…` (3,088,893 bytes; `2dfa21ec…`, 3,088,241 bytes, before the runtime upgrade), checked by `sha256sum` in the build stage and by `probeYtdlpRuntime` before every use |
 | Python | Debian Bookworm system `python3` (3.11). The release requires >= 3.11 (2026.08.19 required >= 3.10) |
@@ -1514,6 +1514,11 @@ version and digest, Stage A's version, both Python policy verifiers), and
 (VIDEOFETCH-LD3E-LINUX-ACCEPTANCE-KIT-IDENTITY-RECONCILIATION-001). That is
 source readiness only: no Linux image has been built from this source or
 qualified with the kit yet; that remains its own, separately authorized step.
+*Status note (added 2026-12-04 by the runtime upgrade below; the paragraph above
+is kept as written): that step has since happened. An image built from this
+source was qualified with the kit and promoted (`sha256:1eca1cda…`; see the
+Production Worker records further down), and every later Worker image carried
+the same `2026.08.19+videofetch.ld3e1` runtime until the upgrade.*
 
 **The runtime upgrade** (VIDEOFETCH-YTDLP-CONTROLLED-RUNTIME-UPGRADE-AND-COMPATIBILITY-ASSESSMENT-001;
 source only: no image built from it is promoted until a separately authorized
