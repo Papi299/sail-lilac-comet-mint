@@ -455,7 +455,7 @@ describe("Dockerfile.worker container policy", () => {
       }
       return "";
     }
-    const VENDORED = "vendor/yt-dlp/2026.08.19-videofetch-ld3e/";
+    const VENDORED = "vendor/yt-dlp/2026.11.23-videofetch-ld3e/";
 
     it("fetches exactly one yt-dlp artifact, by ADD, with no download tooling", () => {
       const adds = addDirectives().filter((args) => args.includes("yt-dlp"));

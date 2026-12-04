@@ -1439,7 +1439,9 @@ follows once the deployment artefacts have been reviewed and installed.
 
 ## 4. yt-dlp
 
-**The Worker image ships a pinned yt-dlp runtime (`2026.08.19`). Generic yt-dlp
+**The Worker image ships a pinned yt-dlp runtime (upstream `2026.08.19` with the
+LD-3e correction in the promoted image; upstream `2026.11.23` with the same
+correction in the source since the runtime upgrade, §4a). Generic yt-dlp
 execution is implemented in the source as of Phase 10C3, was accepted live in
 Phase 10D, and is ENABLED in Production since Phase 10E.**
 
@@ -1472,11 +1474,11 @@ as of `PHASE-10C1-YTDLP-RUNTIME-FOUNDATION-001`.*
 
 | Property | Value |
 | :--- | :--- |
-| yt-dlp release | `2026.08.19` (exact, immutable release tag) |
-| Installed identity | `2026.08.19+videofetch.ld3e1` since the LD-3e source change (see below); `--version` prints it and the probe requires it exactly |
+| yt-dlp release | `2026.11.23` (exact, immutable release tag) since the runtime upgrade (see below); `2026.08.19` before it |
+| Installed identity | `2026.11.23+videofetch.ld3e1` since the runtime upgrade; `2026.08.19+videofetch.ld3e1` since the LD-3e source change (see below) and in every image built before the upgrade. `--version` prints it and the probe requires it exactly |
 | Artifact | The official **platform-independent Unix zipimport executable** — the release's bare `yt-dlp` asset — with two archive members replaced at image-build time (LD-3e) |
-| SHA-256 | Upstream asset: pinned in `Dockerfile.worker` via `ADD --checksum` and verified at build time. Installed artifact: `2dfa21ec…` (3,088,241 bytes), checked by `sha256sum` in the build stage and by `probeYtdlpRuntime` before every use |
-| Python | Debian Bookworm system `python3` (3.11). The release requires >= 3.10 |
+| SHA-256 | Upstream asset: pinned in `Dockerfile.worker` via `ADD --checksum` and verified at build time. Installed artifact: `ea103104…` (3,088,893 bytes; `2dfa21ec…`, 3,088,241 bytes, before the runtime upgrade), checked by `sha256sum` in the build stage and by `probeYtdlpRuntime` before every use |
+| Python | Debian Bookworm system `python3` (3.11). The release requires >= 3.11 (2026.08.19 required >= 3.10) |
 | Bundled EJS | `yt_dlp_ejs` 0.8.0, shipped **inside** the artifact |
 | Install path | `/usr/local/lib/videofetch/yt-dlp`, root-owned, mode `0555`, on the read-only root filesystem |
 
@@ -1512,6 +1514,20 @@ version and digest, Stage A's version, both Python policy verifiers), and
 (VIDEOFETCH-LD3E-LINUX-ACCEPTANCE-KIT-IDENTITY-RECONCILIATION-001). That is
 source readiness only: no Linux image has been built from this source or
 qualified with the kit yet; that remains its own, separately authorized step.
+
+**The runtime upgrade** (VIDEOFETCH-YTDLP-CONTROLLED-RUNTIME-UPGRADE-AND-COMPATIBILITY-ASSESSMENT-001;
+source only: no image built from it is promoted until a separately authorized
+release). The base moves to upstream `2026.11.23`. Its `yt_dlp/downloader/http.py`
+is byte-identical to 2026.08.19's, and the chunk-integrity contract still fails
+against the unmodified asset (and against the 2026.12.03 nightly), so the same
+accepted correction is forward-ported unchanged from
+`vendor/yt-dlp/2026.11.23-videofetch-ld3e/`, with a new identity member and new
+pins. The earlier directory, `vendor/yt-dlp/2026.08.19-videofetch-ld3e/`, is kept
+unchanged as the reviewed record of the runtime it built; no build reads it, and
+`ytdlp-patched-runtime-policy.test.ts` pins its files. Every independent copy of
+the identity in the acceptance kit moved with it, and each now also refuses the
+previous patched identity. The assessment's evidence, including the compatibility
+corpus, lives outside the repository.
 
 `src/worker/runtime/ytdlp-runtime.server.ts` holds the same version, digest and
 paths, and `container-policy.test.ts` asserts the image and the module agree, so

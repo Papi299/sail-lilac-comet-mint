@@ -35,8 +35,8 @@ FROM node:22-bookworm-slim AS worker-base
 # ffmpeg brings ffprobe with it. ca-certificates provides the TLS trust roots
 # used for outbound media fetches.
 #
-# python3 is Debian Bookworm's system interpreter (3.11). yt-dlp 2026.08.19
-# refuses to import on Python < 3.10, so the base image satisfies it directly:
+# python3 is Debian Bookworm's system interpreter (3.11). yt-dlp 2026.11.23
+# refuses to import on Python < 3.11, so the base image satisfies it directly:
 # no virtual environment, no pip, and no third-party Python package is
 # installed anywhere in this build.
 RUN apt-get update \
@@ -46,7 +46,7 @@ RUN apt-get update \
 # The pinned yt-dlp runtime: the LD-3e patched build of one exact upstream release.
 #
 # The upstream asset is the official PLATFORM-INDEPENDENT UNIX ZIPIMPORT
-# executable of yt-dlp 2026.08.19 — a single ~3 MB file with a
+# executable of yt-dlp 2026.11.23 — a single ~3 MB file with a
 # `#!/usr/bin/env python3` shebang and a zip payload. It is deliberately NOT
 # `yt-dlp_linux_aarch64`: the PyInstaller builds unpack themselves into a
 # temporary directory on every run, which this container's read-only root and
@@ -58,9 +58,13 @@ RUN apt-get update \
 # own SHA2-256SUMS at BUILD time, from an immutable release URL (no `latest`,
 # no nightly, no mirror, no `pip install`), with no download tooling in any
 # image — and the reviewed deterministic builder in
-# vendor/yt-dlp/2026.08.19-videofetch-ld3e/ replaces exactly two archive
-# members: yt_dlp/downloader/http.py (the LD-3e chunk correction) and
-# yt_dlp/version.py (the distinct identity `2026.08.19+videofetch.ld3e1`). The
+# vendor/yt-dlp/2026.11.23-videofetch-ld3e/ replaces exactly two archive
+# members: yt_dlp/downloader/http.py (the LD-3e chunk correction, forward-ported
+# unchanged: the upstream member is byte-identical in 2026.08.19 and 2026.11.23)
+# and yt_dlp/version.py (the distinct identity `2026.11.23+videofetch.ld3e1`).
+# (VIDEOFETCH-YTDLP-CONTROLLED-RUNTIME-UPGRADE-AND-COMPATIBILITY-ASSESSMENT-001;
+# vendor/yt-dlp/2026.08.19-videofetch-ld3e/ is the retained, never-built
+# provenance of the previous runtime, 2026.08.19+videofetch.ld3e1.) The
 # builder runs with NO network, verifies every input and its own output, and
 # refuses to write anything else; the result's SHA-256 is checked once more
 # here before anything copies it. Only that one file reaches the final image:
@@ -72,13 +76,13 @@ RUN apt-get update \
 # container-policy.test.ts and ytdlp-patched-runtime-policy.test.ts assert that
 # they agree.
 FROM worker-base AS ytdlp-build
-ADD --checksum=sha256:1fa6733c37ea6fb51c99ad8fe785e7b7e5f3246c9b980230329d4fb72ed8d4d6 \
-    https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp \
+ADD --checksum=sha256:e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256 \
+    https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp \
     /build/upstream/yt-dlp
-COPY vendor/yt-dlp/2026.08.19-videofetch-ld3e/ /build/patch/
+COPY vendor/yt-dlp/2026.11.23-videofetch-ld3e/ /build/patch/
 RUN --network=none mkdir /build/out \
   && python3 -I -B /build/patch/build_patched_ytdlp.py /build/upstream/yt-dlp /build/out/yt-dlp \
-  && echo "2dfa21ec04eebb61612e3e6eb5d24f13527264275a0a34d6ef7e5d33a9260259  /build/out/yt-dlp" | sha256sum --check --strict -
+  && echo "ea1031044cb850b0b05a32de89309e0bf65de59875882e82f7afbb1c517688dd  /build/out/yt-dlp" | sha256sum --check --strict -
 
 # The Worker image proper.
 FROM worker-base

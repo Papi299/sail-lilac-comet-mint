@@ -34,19 +34,36 @@ import { EVIDENCE_SCHEMA_VERSION } from "../deploy/acceptance/ytdlp-generic/lib/
 
 const read = (path) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
-/** The LD-3e patched artifact, literally, as reviewed. Independent of every copy under test. */
+/**
+ * The LD-3e patched artifact, literally, as reviewed: since VIDEOFETCH-YTDLP-CONTROLLED-RUNTIME-UPGRADE-AND-
+ * COMPATIBILITY-ASSESSMENT-001, the same two replacements forward-ported onto upstream 2026.11.23. Independent of
+ * every copy under test.
+ */
 const PATCHED = Object.freeze({
-  version: "2026.08.19+videofetch.ld3e1",
-  sha256: "2dfa21ec04eebb61612e3e6eb5d24f13527264275a0a34d6ef7e5d33a9260259",
-  bytes: 3_088_241,
+  version: "2026.11.23+videofetch.ld3e1",
+  sha256: "ea1031044cb850b0b05a32de89309e0bf65de59875882e82f7afbb1c517688dd",
+  bytes: 3_088_893,
   path: "/usr/local/lib/videofetch/yt-dlp",
 });
 
 /** The upstream asset the build starts from: provenance, never a release runtime. */
 const UPSTREAM = Object.freeze({
+  version: "2026.11.23",
+  sha256: "e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256",
+  bytes: 3_073_120,
+});
+
+/**
+ * The runtimes before this pin: the previous patched build and its upstream input. Both are history (records
+ * measured under them stay evidence of what they measured), and neither is accepted as the current identity.
+ */
+const PREVIOUS_PATCHED = Object.freeze({
+  version: "2026.08.19+videofetch.ld3e1",
+  sha256: "2dfa21ec04eebb61612e3e6eb5d24f13527264275a0a34d6ef7e5d33a9260259",
+});
+const HISTORICAL_UPSTREAM = Object.freeze({
   version: "2026.08.19",
   sha256: "1fa6733c37ea6fb51c99ad8fe785e7b7e5f3246c9b980230329d4fb72ed8d4d6",
-  bytes: 3_072_469,
 });
 
 const VERIFIERS = Object.freeze([
@@ -85,7 +102,7 @@ let dockerfile;
 before(async () => {
   await import("./register-ts-aliases.mjs");
   ({ YTDLP_RUNTIME } = await import("../src/worker/runtime/ytdlp-runtime.server.ts"));
-  manifest = JSON.parse(read("vendor/yt-dlp/2026.08.19-videofetch-ld3e/PATCH-MANIFEST.json"));
+  manifest = JSON.parse(read("vendor/yt-dlp/2026.11.23-videofetch-ld3e/PATCH-MANIFEST.json"));
   dockerfile = dockerInstructions(read("Dockerfile.worker"));
 });
 
@@ -154,6 +171,7 @@ describe("one patched runtime identity across every independent copy", () => {
     const source = read("deploy/acceptance/ytdlp-generic/acceptance.mjs");
     assert.ok(!source.includes(PATCHED.version), "no literal of the patched pin");
     assert.ok(!source.includes(UPSTREAM.version), "no literal of the upstream version");
+    assert.ok(!source.includes(HISTORICAL_UPSTREAM.version), "no literal of the previous runtimes' release");
     assert.match(source, /import \{[^}]*\bEXPECTED_RUNTIME\b[^}]*\} from "\.\/lib\/stage-a\.mjs";/);
     assert.equal(source.match(/^ {2}const pin = EXPECTED_RUNTIME\.ytdlpVersion;$/gm)?.length, 1);
   });
@@ -195,9 +213,27 @@ describe("the upstream input and the HLS-08 base are provenance, not the release
     }
   });
 
-  it("the HLS-08 accepted base keeps its historical runtime — the upstream one — and is not the current pin", () => {
+  it("no current acceptance expectation accepts a previous runtime: the 2026.08.19 patched build or its input", () => {
+    for (const previous of [PREVIOUS_PATCHED, HISTORICAL_UPSTREAM]) {
+      assert.notEqual(YTDLP_RUNTIME.expectedVersion, previous.version);
+      assert.notEqual(YTDLP_RUNTIME.sha256, previous.sha256);
+      assert.notEqual(EXPECTED_YTDLP_RUNTIME.version, previous.version);
+      assert.notEqual(EXPECTED_YTDLP_RUNTIME.sha256, previous.sha256);
+      assert.notEqual(EXPECTED_RUNTIME.ytdlpVersion, previous.version);
+      for (const path of VERIFIERS) {
+        assert.ok(!verifierPins(read(path)).includes(previous.version), path);
+      }
+    }
+    // The previous patched build is the one this pin supersedes, as the new directory's manifest records.
+    assert.deepEqual(
+      [manifest.review.supersedes.identity, manifest.review.supersedes.sha256],
+      [PREVIOUS_PATCHED.version, PREVIOUS_PATCHED.sha256],
+    );
+  });
+
+  it("the HLS-08 accepted base keeps its historical runtime — the 2026.08.19 upstream one — and is not the current pin", () => {
     assert.ok(Object.isFrozen(HLS08_ACCEPTED_BASE));
-    assert.equal(HLS08_ACCEPTED_BASE.ytdlpVersion, UPSTREAM.version);
+    assert.equal(HLS08_ACCEPTED_BASE.ytdlpVersion, HISTORICAL_UPSTREAM.version);
     assert.notEqual(HLS08_ACCEPTED_BASE.ytdlpVersion, YTDLP_RUNTIME.expectedVersion);
     assert.equal(HLS08_ACCEPTED_BASE.sourceCommit, "593f47dfffe79f166d40af6575c6130668e56af0");
     assert.equal(HLS08_ACCEPTED_BASE.imageDigest, "sha256:5925515fb002cd7203228325e1d30fd5987eafde3043ca1663162b9fe04df21e");

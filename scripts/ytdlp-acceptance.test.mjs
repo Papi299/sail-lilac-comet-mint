@@ -239,7 +239,7 @@ function passingStageAObservations(overrides = {}) {
       workerNetNamespace: "net:[4026532355]",
       mediaNetNamespace: "net:[4026532355]",
     }),
-    ytdlpVersion: measured("2026.08.19+videofetch.ld3e1"),
+    ytdlpVersion: measured("2026.11.23+videofetch.ld3e1"),
     pythonVersion: measured("3.11.2"),
     nodeVersion: measured("v22.23.2"),
     bundledEjsVersion: measured("0.8.0"),
@@ -637,7 +637,7 @@ function makeFakeWorld(options = {}) {
     ytdlpEnabled: options.ytdlpEnabled ?? null,
     services: options.services ?? "active",
     egressExit: options.egressExit ?? 0,
-    ytdlpVersion: options.ytdlpVersion ?? "2026.08.19+videofetch.ld3e1",
+    ytdlpVersion: options.ytdlpVersion ?? "2026.11.23+videofetch.ld3e1",
     sites: options.sites ?? { ytdlp: false, ytdlpInstalled: true, ytdlpEnabled: false, ffmpeg: true },
     imageIds: options.imageIds ?? { [`videofetch-worker:${SHA}`]: IMAGE_ID, "videofetch-worker:latest": IMAGE_ID },
     runningImage: options.runningImage ?? IMAGE_ID,
@@ -2672,6 +2672,10 @@ describe("Stage A gates", () => {
       // LD-3e: the unpatched upstream identity, and near misses of the patched one.
       "2026.08.19", "2026.08.19+videofetch.ld3e2", "2026.08.19+VideoFetch.ld3e1", "2026.08.19+videofetch",
       " 2026.08.19+videofetch.ld3e1", "2026.08.19+videofetch.ld3e1\n",
+      // The runtime upgrade: the previous patched identity itself, the new upstream identity and a nightly, and near
+      // misses of the new patched one.
+      "2026.08.19+videofetch.ld3e1", "2026.11.23", "2026.12.03.232933", "2026.11.23+videofetch.ld3e2",
+      "2026.11.23+VideoFetch.ld3e1", " 2026.11.23+videofetch.ld3e1", "2026.11.23+videofetch.ld3e1\n",
     ]) {
       const result = evaluateStageA(passingStageAObservations({ ytdlpVersion: measured(version) }));
       assert.equal(result.summary.verdict, OUTCOMES.FAIL, version);
@@ -2770,8 +2774,11 @@ describe("Stage A gates", () => {
 // ── LD-3e: Stage A's ONE runtime identity (VIDEOFETCH-LD3E-LINUX-ACCEPTANCE-KIT-IDENTITY-RECONCILIATION-001) ──
 
 describe("Stage A runtime pin (LD-3e)", () => {
-  const PATCHED = "2026.08.19+videofetch.ld3e1";
-  const UPSTREAM = "2026.08.19";
+  // Since VIDEOFETCH-YTDLP-CONTROLLED-RUNTIME-UPGRADE-AND-COMPATIBILITY-ASSESSMENT-001: the LD-3e build forward-ported
+  // onto upstream 2026.11.23. PREVIOUS is the patched build it supersedes (what Production reports before release).
+  const PATCHED = "2026.11.23+videofetch.ld3e1";
+  const UPSTREAM = "2026.11.23";
+  const PREVIOUS = "2026.08.19+videofetch.ld3e1";
   const versionCheck = (result) => result.checks.find((entry) => entry.id === "runtime.ytdlp-version");
 
   it("E1. the patched identity passes, and the check names the one identity it required", () => {
@@ -2797,7 +2804,10 @@ describe("Stage A runtime pin (LD-3e)", () => {
   });
 
   it("E3. one observation can satisfy exactly one identity: the gate admits the patched string and nothing else", () => {
-    const candidates = [PATCHED, UPSTREAM, "2026.08.19+videofetch.ld3e2", "2026.08.19.1", `${PATCHED} `, PATCHED.toUpperCase()];
+    const candidates = [
+      PATCHED, UPSTREAM, PREVIOUS, "2026.08.19", "2026.11.23+videofetch.ld3e2", "2026.11.23.1", `${PATCHED} `,
+      PATCHED.toUpperCase(),
+    ];
     const admitted = candidates.filter(
       (version) => versionCheck(evaluateStageA(passingStageAObservations({ ytdlpVersion: measured(version) }))).outcome === OUTCOMES.PASS,
     );
@@ -2818,6 +2828,14 @@ describe("Stage A runtime pin (LD-3e)", () => {
     const entry = record.checks.find((check) => check.id === "runtime.ytdlp-version");
     assert.deepEqual([entry.outcome, entry.detail], [OUTCOMES.FAIL, `yt-dlp is exactly ${PATCHED}`]);
     assert.equal(record.schemaVersion, EVIDENCE_SCHEMA_VERSION, "no evidence schema bump");
+  });
+
+  it("E5. the previous patched identity — what a deployment without the runtime upgrade reports — FAILS (measured)", () => {
+    const result = evaluateStageA(passingStageAObservations({ ytdlpVersion: measured(PREVIOUS) }));
+    assert.equal(result.summary.verdict, OUTCOMES.FAIL);
+    assert.equal(versionCheck(result).outcome, OUTCOMES.FAIL);
+    assert.equal(versionCheck(result).detail, `yt-dlp is exactly ${PATCHED}`);
+    assert.deepEqual(result.summary.blocking, ["runtime.ytdlp-version"]);
   });
 });
 
@@ -2985,6 +3003,29 @@ describe("Stage A admission requires the current runtime pin (LD-3e)", () => {
       const loaded = await admit(record);
       assert.equal(loaded.ok, false, what);
       assert.match(loaded.reason, literally(`measured yt-dlp "${RETIRED}", not the current runtime pin ${PIN}`), what);
+    }
+  });
+
+  it("N2c. a PASS sealed under the previous PATCHED pin (2026.08.19+videofetch.ld3e1) is refused like any retired pin", async () => {
+    // VIDEOFETCH-YTDLP-CONTROLLED-RUNTIME-UPGRADE-AND-COMPATIBILITY-ASSESSMENT-001: the pin moved again, and the schema
+    // did not, so a genuine Stage A PASS of the deployment that ran the previous patched build is history, not
+    // authorization for a current-kit Stage B.
+    const PREVIOUS = "2026.08.19+videofetch.ld3e1";
+    assert.notEqual(PIN, PREVIOUS);
+    for (const [what, gradedUnder] of [
+      ["measured and graded under the previous patched pin", PREVIOUS],
+      ["measured under the previous patched pin, graded under the current one", PIN],
+    ]) {
+      const record = stageARecord({ measuredVersion: PREVIOUS, gradedUnder });
+      assert.equal(
+        verifyRecord(record, KEY, { runId: RUN.runId, expectedSha: SHA, runningImageId: IMAGE_ID }).ok,
+        true,
+        `${what}: precondition: authentic, this run, this source, this image`,
+      );
+      const loaded = await admit(record);
+      assert.equal(loaded.ok, false, what);
+      assert.match(loaded.reason, literally(`measured yt-dlp "${PREVIOUS}", not the current runtime pin ${PIN}`), what);
+      assert.equal(loaded.binding, undefined, "it authorizes nothing");
     }
   });
 

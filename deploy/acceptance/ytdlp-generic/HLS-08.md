@@ -136,7 +136,8 @@ after the build proves the overlay's layers begin with the base's layers.
 These are historical values and stay exactly as recorded. A present-day source
 differs from that base in runtime-critical files (`package.json`,
 `package-lock.json` and the runtime module since before LD-3e, `Dockerfile.worker`
-too since LD-3e, which pins the patched `2026.08.19+videofetch.ld3e1`), so the
+too since LD-3e, which pins a patched build: `2026.08.19+videofetch.ld3e1`, and
+since the runtime upgrade `2026.11.23+videofetch.ld3e1`), so the
 overlay refuses it before any Docker command; its applicable qualification is
 the release-image mode (HLS-09.md).
 

@@ -67,7 +67,8 @@ The orchestrator `hls-full-path.mjs` is not forked. It takes a required
   candidate's pin must both be the HLS-08 base's historical `2026.08.19`, as
   before. In `release-image` mode the image's runtime must be the candidate's
   **own** pin, and the historical base is never consulted. Since LD-3e the two
-  differ: the patched `2026.08.19+videofetch.ld3e1` candidate is qualified in
+  differ: the patched candidate (`2026.08.19+videofetch.ld3e1` at LD-3e,
+  `2026.11.23+videofetch.ld3e1` since the runtime upgrade) is qualified in
   `release-image` mode, and overlay qualification against the historical base
   does not apply to it and refuses — before any Docker command, at
   `verifyOverlayContextProvenance`, and again at this predicate.

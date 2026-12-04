@@ -211,15 +211,28 @@ describe("generic source: protocol policy (§16)", () => {
     // the patched artifact by `ytdlp-dash-downloader-contract.server.test.ts`.
     // Both pins are asserted, so a change to EITHER the upstream asset or the
     // patch fails here again.
-    assert.equal(YTDLP_RUNTIME.upstream.version, "2026.08.19");
+    //
+    // RESTATED by VIDEOFETCH-YTDLP-CONTROLLED-RUNTIME-UPGRADE-AND-COMPATIBILITY-
+    // ASSESSMENT-001 after the same review, for the forward port of the SAME
+    // two replacements onto upstream 2026.11.23. Against 2026.08.19, the
+    // members the selection depends on are byte-identical
+    // (`downloader/__init__.py`, `dash.py`, `hls.py`, `common.py`, `http.py`
+    // before replacement) except `downloader/fragment.py`, whose ONE change is
+    // inside its `os.name == 'nt'` branch (`concurrent.futures.TimeoutError`
+    // -> `TimeoutError`, the same class on Python 3.11) and so never runs in
+    // this Linux image. `options.py` is byte-identical. The selection was
+    // re-proven against the forward-ported artifact by
+    // `ytdlp-dash-downloader-contract.server.test.ts` (13/13, in the Worker
+    // image's Debian Python 3.11.2) before this restatement.
+    assert.equal(YTDLP_RUNTIME.upstream.version, "2026.11.23");
     assert.equal(
       YTDLP_RUNTIME.upstream.sha256,
-      "1fa6733c37ea6fb51c99ad8fe785e7b7e5f3246c9b980230329d4fb72ed8d4d6",
+      "e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256",
     );
-    assert.equal(YTDLP_RUNTIME.expectedVersion, "2026.08.19+videofetch.ld3e1");
+    assert.equal(YTDLP_RUNTIME.expectedVersion, "2026.11.23+videofetch.ld3e1");
     assert.equal(
       YTDLP_RUNTIME.sha256,
-      "2dfa21ec04eebb61612e3e6eb5d24f13527264275a0a34d6ef7e5d33a9260259",
+      "ea1031044cb850b0b05a32de89309e0bf65de59875882e82f7afbb1c517688dd",
     );
     assert.deepEqual(
       GENERIC_SOURCE_PROTOCOLS.filter((p) => genericAcquisitionLayout(p) === "segmented"),
