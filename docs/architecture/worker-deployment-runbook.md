@@ -1534,6 +1534,28 @@ the identity in the acceptance kit moved with it, and each now also refuses the
 previous patched identity. The assessment's evidence, including the compatibility
 corpus, lives outside the repository.
 
+*What changes for users* (laboratory comparison of the two runtimes inside the
+same Worker image, 2026-12-04; representative public sources, not a site-support
+claim). Option parsing is unchanged: the Worker's analysis and acquisition argv
+parse to identical effective options under both releases. Format admission is
+unchanged too, but it now sees more of what the extractors return:
+
+- YouTube: 2026.11.23 also lists 5.1 audio tracks and the progressive 360p
+  format 18. Where a video has a 5.1 AAC track, the audio preset and the merged
+  video presets now carry it (6 channels, 48 kHz, about three times the audio
+  bytes), and the sizes analysis reports grow to match. MP3 conversion still
+  produces stereo, because FFmpeg downmixes. Where format 18 is listed, it now
+  fills the 360p rung as one progressive file whose size is not known in advance.
+- TikTok: public videos that 2026.08.19 failed with an "unexpected response"
+  error were extracted. `tiktok.py` is unchanged; the likely cause is the
+  refreshed browser User-Agent range.
+- A geo-blocked TikTok post and Bandcamp still fail, now with explicit reasons:
+  the network origin is blocked, or impersonation is required, which this image
+  does not provide. The public error code is the same.
+
+No source that worked in the comparison stopped working, and the controlled
+fixtures produced byte-identical outputs.
+
 `src/worker/runtime/ytdlp-runtime.server.ts` holds the same version, digest and
 paths, and `container-policy.test.ts` asserts the image and the module agree, so
 a bump that touches only one of the two fails the build rather than shipping a
