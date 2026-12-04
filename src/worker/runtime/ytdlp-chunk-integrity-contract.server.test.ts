@@ -30,8 +30,10 @@ import { YTDLP_RUNTIME, buildYtdlpEnvironment, ytdlpPolicyArgs, type YtdlpRuntim
  * source drove an unbounded request loop; and a whole-file answer to a later
  * ranged request was APPENDED to the pieces already written, so the Worker
  * received a successfully "completed" file with duplicated bytes. The patched
- * runtime this repository now builds (`vendor/yt-dlp/2026.08.19-videofetch-ld3e/`)
- * corrects both. This file proves it against the exact artifact.
+ * runtime this repository now builds (`vendor/yt-dlp/2026.11.23-videofetch-ld3e/`,
+ * the same correction forward-ported onto upstream 2026.11.23, whose
+ * `http.py` is unchanged and still has both defects) corrects both. This file
+ * proves it against the exact artifact.
  *
  * PROVENANCE. A port of the accepted laboratory harness and judge of
  * VIDEOFETCH-LD3E-PINNED-YTDLP-CHUNK-DEPENDENCY-REMEDIATION-DESIGN-002

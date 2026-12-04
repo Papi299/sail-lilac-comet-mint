@@ -44,24 +44,47 @@ import { runProcess, type RunResult } from "../../services/processing/process-ru
  * Since LD-3e (VIDEOFETCH-LD3E-PINNED-YTDLP-PATCHED-RUNTIME-SOURCE-
  * IMPLEMENTATION-001) the installed artifact is NOT the upstream asset itself:
  * it is that asset with exactly two archive members replaced by the reviewed
- * files in `vendor/yt-dlp/2026.08.19-videofetch-ld3e/` — the chunk correction
+ * files in `vendor/yt-dlp/2026.11.23-videofetch-ld3e/` — the chunk correction
  * (`yt_dlp/downloader/http.py`) and a distinct identity (`yt_dlp/version.py`)
  * — built deterministically at image-build time. `upstream` pins the asset the
  * build starts from; `expectedVersion`, `sha256` and `sizeBytes` pin the file
  * the Worker actually runs. Upgrades are code-review and deployment events,
  * never runtime events: no environment variable, configuration value or
  * request field can select another artifact or identity.
+ *
+ * Since VIDEOFETCH-YTDLP-CONTROLLED-RUNTIME-UPGRADE-AND-COMPATIBILITY-
+ * ASSESSMENT-001 the base is upstream 2026.11.23. Its `http.py` is byte-identical
+ * to 2026.08.19's, so the same accepted chunk correction is forward-ported
+ * unchanged; only the identity member and the pins are new. The previous
+ * runtime (`2026.08.19+videofetch.ld3e1`, 2dfa21ec…) keeps its reviewed sources
+ * in `vendor/yt-dlp/2026.08.19-videofetch-ld3e/`, which no build reads.
+ *
+ * Comments across the Worker that cite "yt-dlp 2026.08.19" behaviour name the
+ * release that behaviour was verified against. The upstream code those comments
+ * were checked to read is unchanged in 2026.11.23, compared member by member
+ * and, inside changed members, definition by definition: `options.py`,
+ * `postprocessor/ffmpeg.py`, `extractor/generic.py` and
+ * `downloader/{__init__,common,dash,hls,http}.py` (`http.py` before its
+ * replacement) are byte-identical, and these definitions are AST-equal:
+ * `RetryManager` and `FormatSorter._fill_sorting_fields` in `utils/_utils.py`,
+ * the MPD and M3U8 parsers, `_parse_html5_media_entries` and
+ * `InfoExtractor.RetryManager` in `extractor/common.py`, and `process_info` and
+ * `_build_format_filter` in `YoutubeDL.py`. Two cited definitions did change,
+ * without effect here: `build_format_selector`'s ONE change tests
+ * `tokenize.ENCODING` directly instead of through `getattr` (the same value on
+ * Python 3.11), and `downloader/fragment.py`'s one change is inside its
+ * `os.name == 'nt'` branch.
  */
 export const YTDLP_RUNTIME = Object.freeze({
   /**
-   * Debian Bookworm's system interpreter. yt-dlp 2026.08.19 raises ImportError
-   * on Python < 3.10 (`yt_dlp/__init__.py`); Bookworm ships 3.11, so the
+   * Debian Bookworm's system interpreter. yt-dlp 2026.11.23 raises ImportError
+   * on Python < 3.11 (`yt_dlp/__init__.py`); Bookworm ships 3.11, so the
    * requirement is satisfied by the base image with no venv and no pip.
    */
   pythonPath: "/usr/bin/python3",
 
   /** Minimum interpreter the pinned yt-dlp release accepts. */
-  minPythonVersion: "3.10",
+  minPythonVersion: "3.11",
 
   /**
    * The official platform-independent Unix zipimport executable, installed
@@ -76,32 +99,33 @@ export const YTDLP_RUNTIME = Object.freeze({
    * The installed artifact's identity, exactly as its `--version` prints it.
    * The probe accepts this string and nothing else.
    *
-   * `2026.08.19` keeps the upstream release traceable; `+videofetch.ld3e1` is a
+   * `2026.11.23` keeps the upstream release traceable; `+videofetch.ld3e1` is a
    * PEP 440 local version label that no upstream build (release or nightly,
    * whose versions are digits only) can print. The unmodified upstream
-   * artifact prints `2026.08.19` and is therefore refused.
+   * artifact prints `2026.11.23` and is therefore refused, and so is the
+   * previous runtime, which prints `2026.08.19+videofetch.ld3e1`.
    */
-  expectedVersion: "2026.08.19+videofetch.ld3e1",
+  expectedVersion: "2026.11.23+videofetch.ld3e1",
 
   /**
    * SHA-256 of the exact installed artifact (the LD-3e patched build). Checked
    * at image-build time in `Dockerfile.worker`, and by `probeYtdlpRuntime`
    * BEFORE the file is executed.
    */
-  sha256: "2dfa21ec04eebb61612e3e6eb5d24f13527264275a0a34d6ef7e5d33a9260259",
+  sha256: "ea1031044cb850b0b05a32de89309e0bf65de59875882e82f7afbb1c517688dd",
 
   /** The installed artifact's exact size: the probe's digest read never reads more than this plus one byte. */
-  sizeBytes: 3_088_241,
+  sizeBytes: 3_088_893,
 
   /** The upstream release asset the image build starts from. */
   upstream: Object.freeze({
     /** The upstream release. */
-    version: "2026.08.19",
+    version: "2026.11.23",
     /** The exact asset the image fetches. Immutable release URL, never `latest`. */
     releaseUrl:
-      "https://github.com/yt-dlp/yt-dlp/releases/download/2026.08.19/yt-dlp",
+      "https://github.com/yt-dlp/yt-dlp/releases/download/2026.11.23/yt-dlp",
     /** Published in the release's SHA2-256SUMS; enforced by `ADD --checksum` at build time. */
-    sha256: "1fa6733c37ea6fb51c99ad8fe785e7b7e5f3246c9b980230329d4fb72ed8d4d6",
+    sha256: "e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256",
   }),
 
   /**
@@ -193,7 +217,8 @@ export function buildYtdlpEnvironment(opts: { workDir?: string } = {}): NodeJS.P
  * The approved JavaScript runtime.
  *
  * yt-dlp 2026.08.19 enables ONLY `deno` by default (`--js-runtimes` defaults to
- * `['deno']`), and resolves an unlocated runtime by searching PATH. Neither is
+ * `['deno']`; unchanged in 2026.11.23, whose `options.py` is byte-identical),
+ * and resolves an unlocated runtime by searching PATH. Neither is
  * acceptable here: Deno is not in this image, and ambient discovery is exactly
  * what the closed policy exists to prevent.
  *
@@ -215,8 +240,10 @@ export function approvedJsRuntimePath(): string {
  * URL, no `-f` and no `-o` — Phase 10C1 has no user-URL execution path at all.
  *
  * Every flag below is verified against yt-dlp 2026.08.19's own `options.py`
- * rather than assumed from historical spelling. In particular the plugin
- * switch is `--no-plugin-dirs` (there is no `--no-plugins` in this release),
+ * rather than assumed from historical spelling (2026.11.23's `options.py` is
+ * byte-identical; the parsed effective options are re-checked in the image by
+ * `deploy/acceptance/ytdlp-generic/verify-download-policy.py`). In particular
+ * the plugin switch is `--no-plugin-dirs` (there is no `--no-plugins` in this release),
  * and `--no-js-runtimes` MUST precede `--js-runtimes` because the latter
  * appends to whatever the former did not clear.
  */
@@ -291,9 +318,10 @@ export function ytdlpPolicyArgs(opts: { workDir?: string } = {}): readonly strin
 }
 
 /**
- * Source modes where yt-dlp 2026.08.19 selects `FFmpegFD` for ACQUISITION even
- * under `--downloader=native`, and which later generic integration must
- * therefore reject (or separately design for) rather than execute.
+ * Source modes where yt-dlp 2026.08.19 (and 2026.11.23, whose
+ * `yt_dlp/downloader/__init__.py` is byte-identical) selects `FFmpegFD` for
+ * ACQUISITION even under `--downloader=native`, and which later generic
+ * integration must therefore reject (or separately design for) rather than execute.
  *
  * This matters because of an accepted Worker invariant:
  *

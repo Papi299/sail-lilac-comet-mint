@@ -1606,8 +1606,13 @@ describe("hls acceptance identity checks", () => {
 // ── LD-3e: the runtime pin per mode (VIDEOFETCH-LD3E-LINUX-ACCEPTANCE-KIT-IDENTITY-RECONCILIATION-001) ──
 
 describe("hls runtime pin per mode (LD-3e)", () => {
-  const PATCHED = "2026.08.19+videofetch.ld3e1";
+  // The current pin (since VIDEOFETCH-YTDLP-CONTROLLED-RUNTIME-UPGRADE-AND-COMPATIBILITY-ASSESSMENT-001, the LD-3e
+  // build forward-ported onto upstream 2026.11.23); UPSTREAM is the HLS-08 base's historical upstream runtime;
+  // PREVIOUS is the patched build the current pin supersedes; NEW_UPSTREAM is the current pin's unpatched input.
+  const PATCHED = "2026.11.23+videofetch.ld3e1";
   const UPSTREAM = "2026.08.19";
+  const PREVIOUS = "2026.08.19+videofetch.ld3e1";
+  const NEW_UPSTREAM = "2026.11.23";
   const holds = (opts, reportedVersion, pinnedVersion) => acceptanceYtdlpPinHolds(opts, { reportedVersion, pinnedVersion });
 
   it("D1/D2. release-image mode requires the candidate's own pin, and never the HLS-08 historical base", () => {
@@ -1616,6 +1621,9 @@ describe("hls runtime pin per mode (LD-3e)", () => {
     for (const [reported, pinned] of [
       [UPSTREAM, PATCHED], // an image shipping the unpatched artifact under the LD-3e pin
       [PATCHED, UPSTREAM],
+      [PREVIOUS, PATCHED], // an image still shipping the previous patched build under the current pin
+      [NEW_UPSTREAM, PATCHED], // an image shipping the current pin's unpatched input
+      ["2026.11.23+videofetch.ld3e2", PATCHED],
       ["2026.08.19+videofetch.ld3e2", PATCHED],
       [null, PATCHED],
       [undefined, PATCHED],
@@ -1633,11 +1641,12 @@ describe("hls runtime pin per mode (LD-3e)", () => {
     assert.equal(holds(OVERLAY_OPTS, PATCHED, PATCHED), false, "an LD-3e candidate cannot be qualified by overlay");
     assert.equal(holds(OVERLAY_OPTS, UPSTREAM, PATCHED), false, "LD-3e source on the historical image");
     assert.equal(holds(OVERLAY_OPTS, PATCHED, UPSTREAM), false);
+    assert.equal(holds(OVERLAY_OPTS, PREVIOUS, PREVIOUS), false, "nor can a candidate of the previous patched build");
     assert.equal(holds(OVERLAY_OPTS, null, UPSTREAM), false);
   });
 
   it("overlay mode is exactly the historical predicate over every combination", () => {
-    const values = [PATCHED, UPSTREAM, "2026.09.01", "", null, undefined];
+    const values = [PATCHED, UPSTREAM, PREVIOUS, NEW_UPSTREAM, "2026.09.01", "", null, undefined];
     for (const reported of values) {
       for (const pinned of values) {
         // The pre-LD-3e orchestrator's expression, verbatim in shape.

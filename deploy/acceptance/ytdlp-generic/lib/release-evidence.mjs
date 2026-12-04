@@ -237,7 +237,11 @@ import {
  *        schema is NOT bumped. -09 records measured under the earlier pin
  *        (`2026.08.19`, `1fa6733c…`) stay valid for the candidates and the
  *        artifact they recorded; they are not LD-3e evidence, and this
- *        harness refuses them as a PASS of its own pin.
+ *        harness refuses them as a PASS of its own pin. The same holds after
+ *        VIDEOFETCH-YTDLP-CONTROLLED-RUNTIME-UPGRADE-AND-COMPATIBILITY-
+ *        ASSESSMENT-001 moved the pin to `2026.11.23+videofetch.ld3e1`: -09
+ *        records measured under `2026.08.19+videofetch.ld3e1` (`2dfa21ec…`)
+ *        stay evidence of that artifact, not of the new pin.
  */
 export const SPLIT07_EVIDENCE_SCHEMA = "split07-release-image-candidate-09";
 
@@ -426,15 +430,18 @@ export const FORBIDDEN_IMAGE_ENVIRONMENT_NAMES = Object.freeze([
 /**
  * The pinned media runtime a release candidate must ship, exactly.
  *
- * Since LD-3e this is the PATCHED artifact `Dockerfile.worker` builds: the
- * upstream 2026.08.19 asset with exactly two archive members replaced from
- * `vendor/yt-dlp/2026.08.19-videofetch-ld3e/` (`PATCH-MANIFEST.json`), whose
- * `--version` prints `2026.08.19+videofetch.ld3e1`. The unpatched upstream
- * asset (`2026.08.19`, `1fa6733c…`) is that build's INPUT, pinned by the
- * Dockerfile's `ADD --checksum` and `YTDLP_RUNTIME.upstream`; it is not a
- * release runtime, and an image shipping it fails `runtime/ytdlp-version` and
+ * Since LD-3e this is the PATCHED artifact `Dockerfile.worker` builds. Since
+ * VIDEOFETCH-YTDLP-CONTROLLED-RUNTIME-UPGRADE-AND-COMPATIBILITY-ASSESSMENT-001
+ * it is the upstream 2026.11.23 asset with exactly two archive members
+ * replaced from `vendor/yt-dlp/2026.11.23-videofetch-ld3e/`
+ * (`PATCH-MANIFEST.json`), whose `--version` prints
+ * `2026.11.23+videofetch.ld3e1`. The unpatched upstream asset (`2026.11.23`,
+ * `e8665ed6…`) is that build's INPUT, pinned by the Dockerfile's
+ * `ADD --checksum` and `YTDLP_RUNTIME.upstream`; it is not a release runtime,
+ * and an image shipping it fails `runtime/ytdlp-version` and
  * `runtime/ytdlp-sha256` here (VIDEOFETCH-LD3E-LINUX-ACCEPTANCE-KIT-IDENTITY-
- * RECONCILIATION-001).
+ * RECONCILIATION-001). So does an image still shipping the previous patched
+ * runtime, `2026.08.19+videofetch.ld3e1` (`2dfa21ec…`).
  *
  * An independent copy on purpose: the host driver runs this module on the VM's
  * older Node, which cannot load `src/worker/runtime/ytdlp-runtime.server.ts`.
@@ -442,14 +449,15 @@ export const FORBIDDEN_IMAGE_ENVIRONMENT_NAMES = Object.freeze([
  * `YTDLP_RUNTIME`, the manifest's output and the Dockerfile's final checksum,
  * so a one-sided change fails.
  *
- * A record produced under the previous value (`2026.08.19`, `1fa6733c…`) stays
- * evidence of exactly what it measured — its own `runtime` block says which
+ * A record produced under a previous value (`2026.08.19`, `1fa6733c…`, or
+ * `2026.08.19+videofetch.ld3e1`, `2dfa21ec…`) stays evidence of exactly what it
+ * measured — its own `runtime` block says which
  * artifact that was — and is not evidence of this one (`assertPassEarned`).
  */
 export const EXPECTED_YTDLP_RUNTIME = Object.freeze({
   path: "/usr/local/lib/videofetch/yt-dlp",
-  version: "2026.08.19+videofetch.ld3e1",
-  sha256: "2dfa21ec04eebb61612e3e6eb5d24f13527264275a0a34d6ef7e5d33a9260259",
+  version: "2026.11.23+videofetch.ld3e1",
+  sha256: "ea1031044cb850b0b05a32de89309e0bf65de59875882e82f7afbb1c517688dd",
   uid: 0,
   gid: 0,
   mode: "0555",
@@ -1293,7 +1301,7 @@ function assertPassEarned(record) {
   // `runtime/*` checks above already required it; this re-derives that from
   // the record's own `runtime` block, so a PASS can never name another
   // artifact, and a record measured under an earlier pin (the unpatched
-  // `2026.08.19` included) is refused as THIS pin's qualification rather than
+  // `2026.08.19` and the previous `2026.08.19+videofetch.ld3e1` included) is refused as THIS pin's qualification rather than
   // silently read as one. Not a new requirement, so no schema bump: such a
   // record remains evidence of exactly what it measured.
   const runtime = record.runtime ?? {};

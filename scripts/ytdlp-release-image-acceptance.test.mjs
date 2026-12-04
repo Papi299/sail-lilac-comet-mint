@@ -4481,10 +4481,14 @@ describe("SPLIT-07 -08 driver: the separate-audio clear-HLS child", () => {
 // Linux image build or an in-image measurement.
 
 describe("LD-3e patched runtime identity (synthetic observations, not a Linux image)", () => {
-  const PATCHED_VERSION = "2026.08.19+videofetch.ld3e1";
-  const PATCHED_SHA256 = "2dfa21ec04eebb61612e3e6eb5d24f13527264275a0a34d6ef7e5d33a9260259";
-  const UPSTREAM_VERSION = "2026.08.19";
-  const UPSTREAM_SHA256 = "1fa6733c37ea6fb51c99ad8fe785e7b7e5f3246c9b980230329d4fb72ed8d4d6";
+  // Since VIDEOFETCH-YTDLP-CONTROLLED-RUNTIME-UPGRADE-AND-COMPATIBILITY-ASSESSMENT-001: the LD-3e build forward-ported
+  // onto upstream 2026.11.23. PREVIOUS is the patched build it supersedes.
+  const PATCHED_VERSION = "2026.11.23+videofetch.ld3e1";
+  const PATCHED_SHA256 = "ea1031044cb850b0b05a32de89309e0bf65de59875882e82f7afbb1c517688dd";
+  const UPSTREAM_VERSION = "2026.11.23";
+  const UPSTREAM_SHA256 = "e8665ed64d6b9172773e812f891fb707a0cb1ee8d9ef4fc1acb00cabee4c5256";
+  const PREVIOUS_VERSION = "2026.08.19+videofetch.ld3e1";
+  const PREVIOUS_SHA256 = "2dfa21ec04eebb61612e3e6eb5d24f13527264275a0a34d6ef7e5d33a9260259";
   // The design laboratory's executable: http.py replaced, identity NOT replaced, so it printed 2026.08.19.
   const LAB_SHA256 = "98195b3e6d41980def10331eaacdc5e040c0a2f65da57200e409d3cd139c4a56";
   const RUNTIME_CHECKS = [
@@ -4538,14 +4542,27 @@ describe("LD-3e patched runtime identity (synthetic observations, not a Linux im
     );
   });
 
+  it("B2. the previous patched artifact is refused: by its version alone, by its digest alone, and as a whole", async () => {
+    for (const [what, fault, failing] of [
+      ["version", { version: PREVIOUS_VERSION }, ["runtime/ytdlp-version"]],
+      ["digest", { sha256: PREVIOUS_SHA256 }, ["runtime/ytdlp-sha256"]],
+      ["whole", { version: PREVIOUS_VERSION, sha256: PREVIOUS_SHA256 }, ["runtime/ytdlp-version", "runtime/ytdlp-sha256"]],
+    ]) {
+      const { result, error } = await withRuntime(pinnedArtifact(fault));
+      assert.equal(error, null, `${what}: ${String(error)}`);
+      assert.equal(result.verdict, "FAIL", what);
+      for (const name of failing) assert.equal(outcome(result, name), false, `${what}: ${name}`);
+    }
+  });
+
   it("C. every other identity fault fails, each on its own check", async () => {
     const flipped = `${PATCHED_SHA256.slice(0, -1)}${PATCHED_SHA256.endsWith("9") ? "8" : "9"}`;
     const cases = [
       ["correct version, the laboratory executable's digest", { sha256: LAB_SHA256 }, ["runtime/ytdlp-sha256"]],
       ["correct version, a one-nibble digest change", { sha256: flipped }, ["runtime/ytdlp-sha256"]],
-      ["correct digest, a nightly-shaped version", { version: "2026.08.19.123456" }, ["runtime/ytdlp-version", "runtime/python-can-execute-the-pinned-artifact"]],
-      ["correct digest, the next local label", { version: "2026.08.19+videofetch.ld3e2" }, ["runtime/ytdlp-version", "runtime/python-can-execute-the-pinned-artifact"]],
-      ["correct digest, a case-changed label", { version: "2026.08.19+VideoFetch.ld3e1" }, ["runtime/ytdlp-version", "runtime/python-can-execute-the-pinned-artifact"]],
+      ["correct digest, a nightly-shaped version", { version: "2026.11.23.123456" }, ["runtime/ytdlp-version", "runtime/python-can-execute-the-pinned-artifact"]],
+      ["correct digest, the next local label", { version: "2026.11.23+videofetch.ld3e2" }, ["runtime/ytdlp-version", "runtime/python-can-execute-the-pinned-artifact"]],
+      ["correct digest, a case-changed label", { version: "2026.11.23+VideoFetch.ld3e1" }, ["runtime/ytdlp-version", "runtime/python-can-execute-the-pinned-artifact"]],
       ["correct digest, a padded version", { version: `${PATCHED_VERSION}\n` }, ["runtime/ytdlp-version", "runtime/python-can-execute-the-pinned-artifact"]],
       ["a missing version", { version: undefined }, ["runtime/ytdlp-version", "runtime/python-can-execute-the-pinned-artifact"]],
       ["a null version", { version: null }, ["runtime/ytdlp-version", "runtime/python-can-execute-the-pinned-artifact"]],
@@ -4598,7 +4615,7 @@ describe("LD-3e patched runtime identity (synthetic observations, not a Linux im
     }
     assert.throws(
       () => buildReleaseEvidence(evidenceInput({ runtime: { ytdlpVersion: UPSTREAM_VERSION, ytdlpSha256: UPSTREAM_SHA256 } })),
-      /runtime is not the pinned yt-dlp 2026\.08\.19\+videofetch\.ld3e1: ytdlpVersion, ytdlpSha256 differ/,
+      /runtime is not the pinned yt-dlp 2026\.11\.23\+videofetch\.ld3e1: ytdlpVersion, ytdlpSha256 differ/,
     );
     // A FAIL may record whatever artifact it measured.
     const failing = evidenceInput({ verdict: "FAIL", runtime: { ytdlpVersion: UPSTREAM_VERSION, ytdlpSha256: UPSTREAM_SHA256 } });
