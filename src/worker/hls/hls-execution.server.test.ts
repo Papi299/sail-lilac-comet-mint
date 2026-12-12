@@ -20,12 +20,15 @@ import {
 import type { ClearHlsProcessedMp4 } from "./hls-processing.server.ts";
 import {
   CLEAR_HLS_ACQUISITION_ERROR_CODES,
+  CLEAR_HLS_ACQUISITION_FAILURE_CAUSES,
   CLEAR_HLS_PREFLIGHT_ERROR_CODES,
   acquireSelectedClearHlsMedia,
   processAcquiredClearHlsMedia,
+  withClearHlsAcquisitionFailureCause,
   type ClearHlsAcquisitionPrimitives,
   type ClearHlsProcessingPrimitives,
 } from "./hls-execution.server.ts";
+import { ACQUISITION_FAILURE_CAUSES, acquisitionFailureCauseOf } from "@/services/downloads/acquisition-failure-cause";
 
 /**
  * HLS-6: the clear-HLS ORCHESTRATION seam.
@@ -773,6 +776,9 @@ describe("HLS-6 orchestration module: a seam, not a second implementation", () =
       "./hls-preflight.server.ts",
       "./hls-processing.server.ts",
       "@/services/downloads/acquisition-activity",
+      // VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001:
+      // the closed private cause vocabulary, and nothing that does I/O.
+      "@/services/downloads/acquisition-failure-cause",
       "@/shared/worker/errors",
     ]);
   });
@@ -844,5 +850,77 @@ describe("HLS-6 orchestration module: a seam, not a second implementation", () =
     const rel = relative(ROOT, MODULE_PATH).split("\\").join("/");
     assert.ok(rel.startsWith("src/worker/hls/"));
     assert.equal(rel.startsWith("src/shared/"), false);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001: the
+// PRIVATE diagnostic cause beside each HLS-3 refusal
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("HLS-6 private diagnostic cause: closed, total, and never a change of code", () => {
+  it("is total over the same closed union, every value a member of the closed cause vocabulary", () => {
+    assert.deepEqual(Object.keys(CLEAR_HLS_ACQUISITION_FAILURE_CAUSES).sort(), [...ACQUISITION_FAILURES].sort());
+    for (const cause of Object.values(CLEAR_HLS_ACQUISITION_FAILURE_CAUSES)) {
+      assert.ok((ACQUISITION_FAILURE_CAUSES as readonly string[]).includes(cause), cause);
+    }
+    assert.ok(Object.isFrozen(CLEAR_HLS_ACQUISITION_FAILURE_CAUSES));
+  });
+
+  it("states local I/O for output_error alone: no other reason carries a status number or a transport category", () => {
+    assert.deepEqual(
+      Object.entries(CLEAR_HLS_ACQUISITION_FAILURE_CAUSES).filter(([, cause]) => cause !== "unknown"),
+      [["output_error", "local_io"]],
+    );
+  });
+
+  for (const reason of ACQUISITION_FAILURES) {
+    it(`${reason}: the cause rides beside the unchanged code, on both segment families`, async () => {
+      const fail = async () => {
+        throw new ClearHlsAcquisitionError(reason);
+      };
+      for (const over of [
+        { acquire: fail },
+        { preflight: async () => FMP4_ACQUISITION_PLAN, acquireFmp4: fail },
+      ] as Array<Partial<ClearHlsAcquisitionPrimitives>>) {
+        const err = await refusal(() => acquireSelectedClearHlsMedia(order(), primitives(over)), reason);
+        assert.equal(err.code, CLEAR_HLS_ACQUISITION_ERROR_CODES[reason]);
+        assert.equal(err.message, ERROR_MESSAGES[CLEAR_HLS_ACQUISITION_ERROR_CODES[reason]]);
+        assert.equal(acquisitionFailureCauseOf(err), CLEAR_HLS_ACQUISITION_FAILURE_CAUSES[reason]);
+        assert.deepEqual(Object.keys(err).sort(), Object.keys(new AppError(err.code)).sort(), "nothing is added to the error itself");
+      }
+    });
+  }
+
+  it("a forged reason, a preflight refusal or an unexpected error states nothing: unknown", async () => {
+    const forged = new ClearHlsAcquisitionError("output_error");
+    (forged as { reason: string }).reason = "not_a_member";
+    const cases: Array<[string, Partial<ClearHlsAcquisitionPrimitives>]> = [
+      ["a forged reason", { acquire: async () => { throw forged; } }],
+      ["a preflight refusal", { preflight: async () => { throw new ClearHlsPreflightError("network_error"); } }],
+      [
+        "an unexpected local error",
+        {
+          acquire: async () => {
+            throw Object.assign(new Error(`ENOSPC: no space left on device, write '/work/job-1/x' ${VERY_PRIVATE_HLS_TOKEN}`), { code: "ENOSPC" });
+          },
+        },
+      ],
+    ];
+    for (const [label, over] of cases) {
+      const err = await refusal(() => acquireSelectedClearHlsMedia(order(), primitives(over)), label);
+      assert.equal(acquisitionFailureCauseOf(err), "unknown", label);
+      assert.equal(err.message.includes(VERY_PRIVATE_HLS_TOKEN), false, label);
+    }
+  });
+
+  it("the helper is fail-closed on anything outside the union, prototype keys included, and returns the same error", () => {
+    for (const forged of ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf", "OUTPUT_ERROR", "output_error ", "", 42, null, undefined, {}]) {
+      const err = withClearHlsAcquisitionFailureCause(new AppError("PROCESSING_FAILED"), forged);
+      assert.equal(acquisitionFailureCauseOf(err), "unknown", String(forged));
+    }
+    const kept = new AppError("PROCESSING_FAILED");
+    assert.equal(withClearHlsAcquisitionFailureCause(kept, "output_error"), kept);
+    assert.equal(acquisitionFailureCauseOf(kept), "local_io");
   });
 });

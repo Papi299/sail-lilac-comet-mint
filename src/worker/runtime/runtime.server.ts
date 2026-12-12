@@ -331,6 +331,12 @@ export async function createWorkerRuntime(
         // Every acquisition and processing seam is held to the same validated
         // byte ceiling.
         genericLimits: { maxFileSizeBytes: config.media.maxFileSizeBytes },
+        // VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001:
+        // the one private line of each terminal acquisition failure goes to the
+        // Worker's own journal, in its existing `[worker] …` form, exactly as
+        // the executable entry's other lines do. The executor validates and
+        // closes every field before calling it. A test seam may capture it.
+        reportAcquisitionFailure: (line: string) => console.log(line),
         ...executorDeps,
         // AFTER the test seams: the strict configuration is the one owner of
         // every stage time limit — direct, generic, split, clear-HLS and

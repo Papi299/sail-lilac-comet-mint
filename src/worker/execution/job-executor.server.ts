@@ -61,6 +61,16 @@ import type { ObjectStoreWriter } from "@/worker/storage/writer";
 import type { WorkerVideoMetadata } from "@/shared/worker/contracts";
 import { WorkerErrorCodeSchema } from "@/shared/worker/errors";
 import type { AcquisitionStopCause } from "@/shared/worker/job-failure";
+import {
+  acquisitionFailureCauseOf,
+  type AcquisitionFailureCause,
+} from "@/services/downloads/acquisition-failure-cause";
+import {
+  acquisitionFailureFamilyOf,
+  formatAcquisitionFailureEvent,
+  type AcquisitionFailureFamily,
+  type AcquisitionFailureStage,
+} from "./acquisition-failure-event.ts";
 import { finalizeJobUpload, type FinalizeUploadResult } from "@/worker/storage/upload-lifecycle.server";
 import {
   DEFAULT_WORKER_TIME_LIMITS,
@@ -538,6 +548,18 @@ export type JobExecutorDeps = {
    * test builds directly — no acquisition is watched.
    */
   acquisitionInactivity?: AcquisitionInactivityEnforcement;
+  /**
+   * VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001: where
+   * the ONE private diagnostic line of each terminal acquisition failure goes
+   * (`acquisition-failure-event.ts`). Production composition
+   * (`runtime.server.ts`) supplies the Worker's own journal; absent — only an
+   * executor a test builds directly — no line is written anywhere.
+   *
+   * Observation only: it receives a validated, closed-vocabulary line after the
+   * failure is already durable, and nothing it does — throwing included — can
+   * change the job's outcome, its stage or its cleanup.
+   */
+  reportAcquisitionFailure?: (line: string) => void;
 };
 
 /** The byte half of `GenericDownloadLimits`: the executor's time comes from `timeLimits`. */
@@ -639,6 +661,22 @@ const OBSERVATION_LOST_SIGNALS = new WeakSet<AbortSignal>();
 const ACQUISITION_DEADLINE_SIGNALS = new WeakSet<AbortSignal>();
 
 /**
+ * VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001: the
+ * provenance of an acquisition failure — `acquire()` of THIS execution saw its
+ * seam (or its own post-seam stop check) reject — with the family it
+ * dispatched to and the closed cause the rejection carried. The same rules as
+ * the sets above: keyed by the very execution signal, module-private, no
+ * strong reference, and set only by `acquire()`'s own catch, so a failure in
+ * analysis, processing or upload — or the capacity preflight before any seam
+ * — can never be reported as one. `execute()` reads it once, after the
+ * failure is durable, and it is deleted when the execution ends.
+ */
+const ACQUISITION_FAILURES = new WeakMap<
+  AbortSignal,
+  Readonly<{ family: AcquisitionFailureFamily; cause: AcquisitionFailureCause }>
+>();
+
+/**
  * LD-3b: the plans whose acquisition evidence is in-process transport bytes, by
  * an explicit list: a plan kind not named here is never watched.
  */
@@ -695,6 +733,7 @@ export class JobExecutor {
   private readonly genericDownloadLimits: GenericDownloadLimits;
   private readonly backstopTimers: ExecutionBackstopTimers;
   private readonly createAcquisitionActivitySink: JobExecutorDeps["createAcquisitionActivitySink"];
+  private readonly reportAcquisitionFailure: JobExecutorDeps["reportAcquisitionFailure"];
   private readonly acquisitionInactivity:
     | (Required<Omit<AcquisitionInactivityEnforcement, "policy">> & {
         readonly policy: ResolvedAcquisitionInactivityPolicy;
@@ -810,6 +849,7 @@ export class JobExecutor {
       clearTimeoutFn: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     };
     this.createAcquisitionActivitySink = deps.createAcquisitionActivitySink;
+    this.reportAcquisitionFailure = deps.reportAcquisitionFailure;
     // LD-3b: a window that cannot be measured is refused here, never discovered
     // mid-download.
     const enforcement = deps.acquisitionInactivity;
@@ -1025,18 +1065,71 @@ export class JobExecutor {
           : null;
       const safeMsg = ERROR_MESSAGES[code];
       // §27: the raw error is deliberately never logged and never persisted.
-      if (acquisitionStop === null) this.store.failJob(jobId, code, safeMsg);
-      else this.store.failJob(jobId, code, safeMsg, acquisitionStop);
+      const failed =
+        acquisitionStop === null
+          ? this.store.failJob(jobId, code, safeMsg)
+          : this.store.failJob(jobId, code, safeMsg, acquisitionStop);
+      // VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001:
+      // exactly one private diagnostic line, and only for a failure THIS call
+      // made terminal — never for a row that was missing or already terminal,
+      // and never for the cancellation or shutdown that returned above.
+      if (failed === true) this.reportTerminalAcquisitionFailure(jobId, signal, code);
     } finally {
       // Cleanup is NEVER skipped, on any of the three outcomes above: the
       // active controller is unregistered and the per-job working directory is
       // removed even when the durable row is intentionally left active. The
       // backstop goes first, so no late timer can act during the cleanup.
       backstop.dispose();
+      ACQUISITION_FAILURES.delete(signal);
       this.activeControllers.delete(jobId);
       if (workDir) {
         await this.cleanup(workDir);
       }
+    }
+  }
+
+  /**
+   * The ONE private diagnostic line of a terminal acquisition failure, written
+   * through the injected sink. A failure that never passed through
+   * `acquire()`'s catch has no record and writes nothing.
+   *
+   * The stage is the executor's own provenance, in the precedence `execute()`
+   * uses for the code and the durable stop: the acquisition's absolute
+   * deadline first, then whichever of a watchdog stop, the lifetime backstop or
+   * an observation loss marked the signal — they exclude one another — and
+   * otherwise the seam's own rejection. Only that last stage reports the cause
+   * the rejection carried; every other stage is the Worker's own stop.
+   *
+   * Every field is validated and closed (`formatAcquisitionFailureEvent`), and
+   * nothing here can throw into the caller: a sink that throws, or a line that
+   * fails validation, leaves the already-durable outcome exactly as it is.
+   */
+  private reportTerminalAcquisitionFailure(jobId: string, signal: AbortSignal, code: unknown): void {
+    const failure = ACQUISITION_FAILURES.get(signal);
+    if (failure === undefined) return;
+    ACQUISITION_FAILURES.delete(signal);
+    const report = this.reportAcquisitionFailure;
+    if (report === undefined) return;
+    try {
+      const stage: AcquisitionFailureStage = ACQUISITION_DEADLINE_SIGNALS.has(signal)
+        ? "time-limit"
+        : INACTIVITY_STOPPED_SIGNALS.has(signal)
+          ? "inactivity"
+          : LIFETIME_ABORTED_SIGNALS.has(signal)
+            ? "lifetime"
+            : OBSERVATION_LOST_SIGNALS.has(signal)
+              ? "observation-lost"
+              : "acquisition";
+      const line = formatAcquisitionFailureEvent({
+        jobId,
+        family: failure.family,
+        stage,
+        code,
+        cause: stage === "acquisition" ? failure.cause : "unknown",
+      });
+      if (line !== null) report(line);
+    } catch {
+      /* a diagnostic sink never decides, delays or changes a job's outcome */
     }
   }
 
@@ -1278,6 +1371,13 @@ export class JobExecutor {
       if (watch?.watchdog.snapshot().outcome === "deadline-exceeded") {
         ACQUISITION_DEADLINE_SIGNALS.add(signal);
       }
+      // VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001:
+      // this acquisition failed. Recorded, never acted on here: whether it
+      // ends the job — and so is reported — is `execute()`'s decision.
+      ACQUISITION_FAILURES.set(
+        signal,
+        Object.freeze({ family: acquisitionFailureFamilyOf(plan), cause: acquisitionFailureCauseOf(err) }),
+      );
       throw err;
     } finally {
       // Released the moment the seam settled, before any further await: no

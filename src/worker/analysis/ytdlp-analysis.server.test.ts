@@ -3108,14 +3108,19 @@ describe("SPLIT-05: one fixed audio partner per family (§9/§10)", () => {
 
   it("the WebM family has its OWN single partner, chosen the same way", () => {
     // Drop the mp4 halves so the webm family is the one that wins the buckets.
-    const { selections } = build(LADDER.filter((f) => !String(f.format_id).startsWith("v") && !String(f.format_id).startsWith("a-aac")));
-    const partners = new Set<string>();
-    for (const id of ["preset:best", "preset:1080", "preset:720"]) {
-      const pair = splitPair(selections[id]);
-      assert.equal(pair.audio.container, "webm");
-      partners.add(pair.audio.formatId);
+    // Both orders: the larger partner must win from EITHER position, so only
+    // the size ranking — never upstream position — can be what picks it.
+    const webm = LADDER.filter((f) => !String(f.format_id).startsWith("v") && !String(f.format_id).startsWith("a-aac"));
+    for (const formats of [webm, [...webm].reverse()]) {
+      const { selections } = build(formats);
+      const partners = new Set<string>();
+      for (const id of ["preset:best", "preset:1080", "preset:720"]) {
+        const pair = splitPair(selections[id]);
+        assert.equal(pair.audio.container, "webm");
+        partners.add(pair.audio.formatId);
+      }
+      assert.deepEqual([...partners], ["a-opus-hi"]);
     }
-    assert.deepEqual([...partners], ["a-opus-hi"]);
   });
 
   it("upstream ORDER introduces no second pairing policy", () => {
@@ -4411,20 +4416,23 @@ describe("SOURCE-FILESIZE-ESTIMATE-DRIFT-001: declared vs approximate sizes", ()
 
   it("ranking still reads approximations: the larger estimate wins its rung, and publishes nothing", async () => {
     // Identical in every ranked respect except the approximation, with the
-    // LARGER estimate later in the list, so only the size tiebreak can pick it.
+    // LARGER estimate EARLIER in the list — the position the final tiebreak
+    // does NOT prefer (the later row is the pinned runtime's preferred one) —
+    // so only the size tiebreak can pick it.
     const result = await analyzeFormats([
-      muxed({ filesize_approx: N }, { format_id: "mux-small" }),
       muxed({ filesize_approx: 2 * N }, { format_id: "mux-large" }),
+      muxed({ filesize_approx: N }, { format_id: "mux-small" }),
     ]);
     assert.deepEqual(bestSizes(result), { publicSize: null, privateSize: null, formatId: "mux-large" });
     const rung = singleSource(result.selections["preset:1080"]);
     assert.equal(rung.formatId, "mux-large");
     assert.equal(rung.fileSize, null);
 
-    // Control: with no sizes at all, upstream position decides instead.
+    // Control: with no sizes at all, upstream position decides instead — the
+    // later row.
     const control = await analyzeFormats([
-      muxed({}, { format_id: "mux-small" }),
       muxed({}, { format_id: "mux-large" }),
+      muxed({}, { format_id: "mux-small" }),
     ]);
     assert.equal(bestSizes(control).formatId, "mux-small");
   });
@@ -4715,29 +4723,32 @@ describe("GENERIC-YTDLP-SIZE-INTEGER-HARDENING-001: only positive integers are b
   describe("ranking", () => {
     it("a malformed declared size does not remove a valid approximation from the tiebreak", async () => {
       // Identical in every ranked respect except the approximation, with the
-      // LARGER estimate later in the list, so only the size tiebreak can pick it.
+      // LARGER estimate EARLIER in the list — the position the final tiebreak
+      // does not prefer — so only the size tiebreak can pick it.
       const result = await analyzeFormats([
-        muxed({ filesize: 5000.5, filesize_approx: N }, { format_id: "mux-small" }),
         muxed({ filesize: 1000.5, filesize_approx: 2 * N }, { format_id: "mux-large" }),
+        muxed({ filesize: 5000.5, filesize_approx: N }, { format_id: "mux-small" }),
       ]);
       assert.deepEqual(bestSizes(result), { publicSize: null, privateSize: null, formatId: "mux-large" });
       assert.equal(singleSource(result.selections["preset:1080"]).formatId, "mux-large");
 
       // Control: with the same malformed declared sizes and no approximation,
-      // upstream position decides instead.
+      // upstream position decides instead — the later row.
       const control = await analyzeFormats([
-        muxed({ filesize: 5000.5 }, { format_id: "mux-small" }),
         muxed({ filesize: 1000.5 }, { format_id: "mux-large" }),
+        muxed({ filesize: 5000.5 }, { format_id: "mux-small" }),
       ]);
       assert.equal(bestSizes(control).formatId, "mux-small");
     });
 
     it("a fractional approximation is not a size in the tiebreak either", async () => {
-      // The earlier row's fractional estimate is larger; read as a byte count it
-      // would win. It is unknown, so the later row's integer estimate wins.
+      // The LATER row's fractional estimate is larger; read as a byte count it
+      // would win, and as the later row it would also win a complete tie. It is
+      // unknown, so only the size tiebreak can pick the earlier row's integer
+      // estimate.
       const result = await analyzeFormats([
-        muxed({ filesize_approx: 2 * N + 0.5 }, { format_id: "mux-frac" }),
         muxed({ filesize_approx: N }, { format_id: "mux-int" }),
+        muxed({ filesize_approx: 2 * N + 0.5 }, { format_id: "mux-frac" }),
       ]);
       assert.equal(bestSizes(result).formatId, "mux-int");
     });
@@ -4858,5 +4869,142 @@ describe("GENERIC-YTDLP-SIZE-INTEGER-HARDENING-001: only positive integers are b
       inventory.renditions.map((r) => r.observed.size),
       ["exact", "exact", "estimated", "unknown", "unknown"],
     );
+  });
+});
+
+// ── VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001 ─────
+
+describe("a COMPLETE ranking tie goes to the pinned runtime's preferred (later) candidate", () => {
+  /*
+   * The pinned runtime prints `-J` `formats` WORST FIRST: `YoutubeDL.sort_formats`
+   * sorts ascending by `FormatSorter.calculate_preference`, and its own
+   * `b`/`best` selector takes the last match. A neutral synthetic source below
+   * lists candidates equal in every ranked respect from LOWER to HIGHER upstream
+   * preference: the corrected final tiebreak (`b.index - a.index`) picks the
+   * later one; the previous rule (`a.index - b.index`) picked the earlier — the
+   * runtime's least preferred. Nothing here claims the later candidate is of
+   * better perceptual quality or resolution: only that the runtime prefers it.
+   */
+  const row = (formatId: string, o: Record<string, unknown> = {}) => ({
+    format_id: formatId, ext: "mp4", protocol: "https", height: 1080, width: 1920, fps: 30,
+    vcodec: "avc1.640028", acodec: "mp4a.40.2", video_ext: "mp4", audio_ext: "none", filesize: 40_000_000, ...o,
+  });
+  const videoOnly = (formatId: string, o: Record<string, unknown> = {}) => row(formatId, { acodec: "none", ...o });
+  const audioOnly = (formatId: string, o: Record<string, unknown> = {}) => ({
+    format_id: formatId, ext: "m4a", protocol: "https", vcodec: "none", acodec: "mp4a.40.2",
+    video_ext: "none", audio_ext: "m4a", filesize: 3_000_000, ...o,
+  });
+
+  const analyze = (formats: ReadonlyArray<Record<string, unknown>>, ffmpegAvailable = true) =>
+    analyzeGenericMediaInternal(SAFE_URL, {
+      limits: LIMITS,
+      runner: async () => ({
+        code: 0,
+        stdout: JSON.stringify({ _type: "video", title: "Neutral tie", duration: 120, live_status: "not_live", formats }),
+        stderr: "",
+      }),
+      probeRuntime: async () => OK_RUNTIME,
+      validateUrl: async (raw: string) => ({ url: raw, hostname: new URL(raw).hostname }),
+      ffmpegAvailable,
+    });
+  type Analysis = Awaited<ReturnType<typeof analyze>>;
+
+  /** Every preset's private source ids, in selection order (video, then audio, for a pair). */
+  const sourceIds = (a: Analysis) =>
+    Object.fromEntries(Object.entries(a.selections).map(([id, v]) => [id, selectionMembers(v).map((m) => m.formatId)]));
+
+  /** The execution plan and selectors fresh execution derives for one preset. */
+  const executionIds = (a: Analysis, presetId: string) => {
+    const plan = deriveExecutionPlan({ strategy: "yt-dlp", ...a }, presetId);
+    assert.equal(plan.strategy, "yt-dlp");
+    if (plan.strategy !== "yt-dlp") throw new Error("unreachable");
+    const generic = plan.generic as { source?: GenericSourceSelection; pair?: { video: GenericSourceSelection; audio: GenericSourceSelection } };
+    const members = generic.pair ? [generic.pair.video, generic.pair.audio] : [generic.source!];
+    return { ids: members.map((m) => m.formatId), selectors: members.map((m) => buildGenericFormatSelector(m)) };
+  };
+
+  it("two muxed rows tied in every ranked respect: the LATER backs every preset, through to the execution selector", async () => {
+    const formats = [row("tie-less-preferred"), row("tie-preferred")];
+    const a = await analyze(formats);
+    assert.deepEqual(sourceIds(a), {
+      "preset:best": ["tie-preferred"],
+      "preset:1080": ["tie-preferred"],
+      "preset:audio": ["tie-preferred"],
+      "preset:mp3": ["tie-preferred"],
+    });
+    for (const presetId of Object.keys(a.selections)) {
+      const { ids, selectors } = executionIds(a, presetId);
+      assert.deepEqual(ids, ["tie-preferred"], presetId);
+      assert.ok(selectors[0]!.startsWith('b*[format_id="tie-preferred"]'), presetId);
+    }
+    // Execution re-analyzes the stored URL: the same document decides the same way.
+    assert.deepEqual(sourceIds(await analyze(formats)), sourceIds(a));
+  });
+
+  it("the same with three tied rows, without FFmpeg, and with no sizes at all", async () => {
+    assert.equal(singleSource((await analyze([row("t1"), row("t2"), row("t3")])).selections["preset:best"]).formatId, "t3");
+    assert.equal(singleSource((await analyze([row("t1"), row("t2")], false)).selections["preset:best"]).formatId, "t2");
+    const unsized = await analyze([row("t1", { filesize: undefined }), row("t2", { filesize: undefined })]);
+    assert.equal(singleSource(unsized.selections["preset:best"]).formatId, "t2");
+  });
+
+  it("unknown resolution: the later of two tied unknown-height rows backs preset:best", async () => {
+    const a = await analyze([row("u1", { height: null, width: null }), row("u2", { height: null, width: null })]);
+    assert.equal(singleSource(a.selections["preset:best"]).formatId, "u2");
+  });
+
+  it("unknown audio: the later of two tied unknown-audio rows backs the video presets", async () => {
+    const a = await analyze([row("unk1", { acodec: null }), row("unk2", { acodec: null })]);
+    assert.equal(singleSource(a.selections["preset:best"]).formatId, "unk2");
+  });
+
+  it("audio-only: the later of two tied audio-only rows backs preset:audio and preset:mp3", async () => {
+    const a = await analyze([row("m1080"), audioOnly("a1"), audioOnly("a2")]);
+    assert.equal(singleSource(a.selections["preset:audio"]).formatId, "a2");
+    assert.equal(singleSource(a.selections["preset:mp3"]).formatId, "a2");
+    assert.equal(singleSource(a.selections["preset:best"]).formatId, "m1080");
+  });
+
+  it("split pairs: each half resolves its own tie to the later row", async () => {
+    const a = await analyze([videoOnly("v1"), videoOnly("v2"), audioOnly("a1"), audioOnly("a2")]);
+    assert.deepEqual(sourceIds(a)["preset:best"], ["v2", "a2"]);
+    assert.deepEqual(executionIds(a, "preset:best").ids, ["v2", "a2"]);
+  });
+
+  it("every ranked respect above the tiebreak still decides first: its preferred row wins from EITHER position", async () => {
+    const cases: ReadonlyArray<readonly [string, Record<string, unknown>, Record<string, unknown>]> = [
+      ["container", { ext: "mp4" }, { ext: "webm", video_ext: "webm", vcodec: "vp9", acodec: "opus" }],
+      ["video codec", { vcodec: "avc1.640028" }, { vcodec: "av01.0.08M.08" }],
+      ["audio codec", { acodec: "mp4a.40.2" }, { acodec: "opus" }],
+      ["known size", { filesize: 50_000_000 }, { filesize: 40_000_000 }],
+      ["approximate size", { filesize: undefined, filesize_approx: 50_000_000 }, { filesize: undefined, filesize_approx: 40_000_000 }],
+      ["fps", { fps: 60 }, { fps: 30 }],
+    ];
+    for (const [respect, preferred, other] of cases) {
+      for (const formats of [[row("win", preferred), row("lose", other)], [row("lose", other), row("win", preferred)]]) {
+        const a = await analyze(formats);
+        assert.equal(singleSource(a.selections["preset:1080"]).formatId, "win", `${respect}: ${formats.map((f) => f.format_id).join(",")}`);
+      }
+    }
+  });
+
+  it("admission is unchanged: an inadmissible LATER row never wins the tie it would otherwise win", async () => {
+    for (const [why, bad] of [
+      ["unsafe selector identity", row("bad id+x")],
+      ["unsupported protocol", row("rtmp", { protocol: "rtmp" })],
+      ["over the size limit", row("huge", { filesize: LIMITS.maxFileSizeBytes + 1 })],
+    ] as const) {
+      const a = await analyze([row("admitted"), bad]);
+      for (const [presetId, ids] of Object.entries(sourceIds(a))) assert.deepEqual(ids, ["admitted"], `${why}: ${presetId}`);
+    }
+  });
+
+  it("a duplicated upstream id (which the pinned runtime never emits) binds the same selector either way", async () => {
+    // The runtime makes ids unique (`process_video_result`), so this is synthetic
+    // only. The private selection names the id; execution's `b*` atom would take
+    // the LAST matching row — the row the corrected tiebreak names too.
+    const a = await analyze([row("dup", { height: 1080 }), row("dup", { height: 1200, width: 2133 })]);
+    assert.equal(singleSource(a.selections["preset:1080"]).formatId, "dup");
+    assert.equal(a.video.sourceQuality?.deliverableMaxHeight, 1200);
   });
 });

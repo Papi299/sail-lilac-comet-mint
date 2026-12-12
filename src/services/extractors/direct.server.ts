@@ -25,6 +25,7 @@ import {
   reportActivity,
   type AcquisitionActivitySink,
 } from "@/services/downloads/acquisition-activity";
+import { httpStatusCause, withAcquisitionFailureCause } from "@/services/downloads/acquisition-failure-cause";
 import type { NormalizedFormat, QualityPreset, VideoMetadata } from "@/types/media";
 
 const MEDIA_EXT = new Set([
@@ -400,13 +401,16 @@ async function transferDirectBody(
     disposeHttpBody(res.body);
     signal.throwIfAborted();
   }
+  // The private diagnostic cause (VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-
+  // FAILURE-DIAGNOSTICS-001) rides beside each error, from the status number
+  // alone; the codes are unchanged.
   if (res.status === 404) {
     disposeHttpBody(res.body);
-    throw new AppError("VIDEO_UNAVAILABLE");
+    throw withAcquisitionFailureCause(new AppError("VIDEO_UNAVAILABLE"), "http_404");
   }
   if (res.status < 200 || res.status >= 300 || !res.body) {
     disposeHttpBody(res.body);
-    throw new AppError("NETWORK_ERROR");
+    throw withAcquisitionFailureCause(new AppError("NETWORK_ERROR"), httpStatusCause(res.status));
   }
   const type = headerString(res.headers["content-type"]) || "";
   if (type.startsWith("text/html")) {
@@ -463,7 +467,11 @@ async function transferDirectBody(
     // caller's cancellation or the absolute deadline fired first.
     await pipeline(nodeReadable, sink, { signal });
   } catch (err) {
-    if (err instanceof AppError || signal.aborted || firstFailure !== "source") throw err;
+    if (err instanceof AppError || signal.aborted) throw err;
+    // The local file stream failed FIRST: still unclassified here, exactly as
+    // before, but its private diagnostic cause is local I/O.
+    if (firstFailure === "sink") throw withAcquisitionFailureCause(err, "local_io");
+    if (firstFailure !== "source") throw err;
     throw new AppError("NETWORK_ERROR");
   }
 }

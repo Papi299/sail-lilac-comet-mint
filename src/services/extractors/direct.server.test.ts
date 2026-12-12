@@ -19,6 +19,7 @@ import {
   setDirectDownloadDeadlineTimerForTests,
   type DirectDownloadDeadlineTimer,
 } from "./direct.server.ts";
+import { acquisitionFailureCauseOf } from "../downloads/acquisition-failure-cause.ts";
 
 /**
  * VIDEOFETCH-LD1-STAGE-TIME-LIMITS-001: the Worker entry's injected acquisition
@@ -506,5 +507,138 @@ describe("direct acquisition transport-failure classification", () => {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001: the
+// PRIVATE diagnostic cause beside each direct refusal — from typed evidence
+// only, and never a change of code
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("direct acquisition: the private diagnostic cause", () => {
+  const MEDIA_URL = "https://cdn.example/video.mp4";
+  let workDir = "";
+
+  beforeEach(async () => {
+    workDir = await mkdtemp(join(tmpdir(), "direct-cause-"));
+  });
+
+  afterEach(async () => {
+    setSafeHttpTestHooks(null);
+    setPinnedRequestFactoryForTests(null);
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  function respond(status: number, body: Readable = Readable.from([Buffer.from("0123456789")])) {
+    setSafeHttpTestHooks({
+      lookup: async () => [{ address: "8.8.8.8", family: 4 }],
+      requestOnce: async () => ({
+        status,
+        headers: { "content-type": "video/mp4", "content-length": "1000" },
+        body,
+      }),
+    });
+  }
+
+  async function rejection(run: Promise<unknown>): Promise<unknown> {
+    try {
+      await run;
+    } catch (err) {
+      return err;
+    }
+    assert.fail("expected a refusal");
+  }
+
+  for (const [status, code, cause] of [
+    [403, "NETWORK_ERROR", "http_403"],
+    [404, "VIDEO_UNAVAILABLE", "http_404"],
+    [410, "NETWORK_ERROR", "http_410"],
+    [429, "NETWORK_ERROR", "http_429"],
+    [401, "NETWORK_ERROR", "http_4xx_other"],
+    [451, "NETWORK_ERROR", "http_4xx_other"],
+    [500, "NETWORK_ERROR", "http_5xx"],
+    [503, "NETWORK_ERROR", "http_5xx"],
+    [504, "NETWORK_ERROR", "http_5xx"],
+  ] as const) {
+    it(`status ${status}: ${code} exactly as before, the private cause ${cause} beside it`, async () => {
+      const body = Readable.from([Buffer.from("error page")]);
+      respond(status, body);
+      const err = await rejection(downloadDirectOriginalWorker(MEDIA_URL, { downloadTimeLimitMs: LIMIT_MS, workDir }));
+      assert.ok(err instanceof AppError);
+      assert.equal(err.code, code);
+      assert.equal(acquisitionFailureCauseOf(err), cause);
+      assert.deepEqual(Object.keys(err).sort(), Object.keys(new AppError(code)).sort(), "nothing is added to the error itself");
+      assert.equal(body.destroyed, true, "the body is still disposed");
+    });
+  }
+
+  it("a local file-stream failure FIRST: still the raw internal error, its private cause local_io, its text untouched", async () => {
+    respond(200);
+    const err = await rejection(
+      downloadDirectOriginalWorker(MEDIA_URL, { downloadTimeLimitMs: LIMIT_MS, workDir: join(workDir, "does-not-exist") }),
+    );
+    assert.equal(err instanceof AppError, false, "a local failure stays internal: the executor classifies it, as before");
+    assert.equal((err as { code?: unknown }).code, "ENOENT");
+    assert.equal(acquisitionFailureCauseOf(err), "local_io");
+  });
+
+  it("a mid-body source failure is NETWORK_ERROR with no cause: the raw transport error carries no typed category", async () => {
+    let sent = false;
+    respond(
+      200,
+      new Readable({
+        read() {
+          if (sent) {
+            this.destroy(Object.assign(new Error("aborted SECRET_UPSTREAM_TEXT"), { code: "ECONNRESET" }));
+            return;
+          }
+          sent = true;
+          this.push(Buffer.from("partial-media"));
+        },
+      }),
+    );
+    const err = await rejection(downloadDirectOriginalWorker(MEDIA_URL, { downloadTimeLimitMs: LIMIT_MS, workDir }));
+    assert.ok(err instanceof AppError);
+    assert.equal(err.code, "NETWORK_ERROR");
+    assert.equal(acquisitionFailureCauseOf(err), "unknown");
+  });
+
+  it("a failure the shared HTTP layer already collapsed before any response states no cause", async () => {
+    setSafeHttpTestHooks({
+      lookup: async () => [{ address: "8.8.8.8", family: 4 }],
+      requestOnce: async () => {
+        throw new AppError("NETWORK_ERROR");
+      },
+    });
+    const err = await rejection(downloadDirectOriginalWorker(MEDIA_URL, { downloadTimeLimitMs: LIMIT_MS, workDir }));
+    assert.ok(err instanceof AppError);
+    assert.equal(err.code, "NETWORK_ERROR");
+    assert.equal(acquisitionFailureCauseOf(err), "unknown");
+  });
+
+  it("a caller cancellation mid-body states no cause", async () => {
+    const caller = new AbortController();
+    respond(
+      200,
+      new Readable({
+        read() {
+          setImmediate(() => this.push(Buffer.from("x")));
+        },
+      }),
+    );
+    let events = 0;
+    const err = await rejection(
+      downloadDirectOriginalWorker(MEDIA_URL, {
+        downloadTimeLimitMs: LIMIT_MS,
+        workDir,
+        signal: caller.signal,
+        onProgress: () => {
+          events += 1;
+          if (events === 4) caller.abort(new AppError("PROCESSING_FAILED", "Job cancelled"));
+        },
+      }),
+    );
+    assert.equal(acquisitionFailureCauseOf(err), "unknown");
   });
 });

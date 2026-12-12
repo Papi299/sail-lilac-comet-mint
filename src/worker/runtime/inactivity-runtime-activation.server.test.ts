@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AppError, ERROR_MESSAGES } from "../../lib/errors.ts";
 import type { AcquisitionActivitySink } from "../../services/downloads/acquisition-activity.ts";
+import { withAcquisitionFailureCause } from "../../services/downloads/acquisition-failure-cause.ts";
 import type { InactivityWatchdogTimerHandle, InactivityWatchdogTimers } from "../../services/downloads/acquisition-inactivity-watchdog.ts";
 import { VideoMetadataSchema, type WorkerObjectKey, type WorkerVideoMetadata } from "../../shared/worker/contracts.ts";
 import { WORKER_RESTART_STAGE_LABEL } from "../../shared/worker/job-failure.ts";
@@ -711,5 +712,95 @@ describe("precedence through the real runtime", () => {
     assert.deepEqual(runtime.store.getJob(jobId), ready);
     assert.equal(writer.puts, 1);
     assert.equal(vt.pendingCount(), 0);
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001 — the
+// ONE private line of a terminal acquisition failure, through the REAL
+// composition root: it reaches the Worker's own journal (console.log, the
+// executable entry's `[worker] …` channel) exactly once, and only it.
+// ═════════════════════════════════════════════════════════════════════════════
+
+describe("the private acquisition-failure line, through the real composition root", () => {
+  const METHODS = ["log", "info", "warn", "error", "debug"] as const;
+
+  /** Runs `body` with every console channel recorded instead of printed. */
+  async function withRecordedConsole<T>(body: () => Promise<T>): Promise<{ value: T; seen: Array<{ method: string; args: unknown[] }> }> {
+    const seen: Array<{ method: string; args: unknown[] }> = [];
+    const originals = METHODS.map((m) => console[m]);
+    for (const m of METHODS) {
+      console[m] = (...args: unknown[]) => {
+        seen.push({ method: m, args });
+      };
+    }
+    try {
+      return { value: await body(), seen };
+    } finally {
+      METHODS.forEach((m, i) => {
+        console[m] = originals[i]!;
+      });
+    }
+  }
+
+  const ours = (seen: Array<{ method: string; args: unknown[] }>) =>
+    seen.filter((s) => s.args.some((a) => typeof a === "string" && a.includes("acquisition failed")));
+
+  it("a direct 403: failed / NETWORK_ERROR, and exactly one validated line on console.log, nothing of the job's URL in it", async () => {
+    const { value: jobId, seen } = await withRecordedConsole(async () => {
+      const runtime = await boot(makeConfig(join(root, "state"), await reservePort()), {
+        objectStoreWriter: new MemoryWriter(),
+        executorDeps: {
+          analyze: async () => directMetadata(),
+          availableWorkDirBytes: async () => Number.MAX_SAFE_INTEGER,
+          downloadOriginal: async () => {
+            throw withAcquisitionFailureCause(new AppError("NETWORK_ERROR"), "http_403");
+          },
+        },
+      });
+      const id = createdJobId(runtime);
+      runtime.wakeQueue();
+      await waitFor(() => runtime.store.getJob(id)!.status === "failed", "the failure to be recorded");
+      await waitFor(() => runtime.executor.activeJobCount === 0, "the execution to unwind");
+      const view = runtime.store.getJob(id)!;
+      assert.equal(view.errorCode, "NETWORK_ERROR");
+      assert.equal(view.safeErrorMessage, ERROR_MESSAGES.NETWORK_ERROR);
+      return id;
+    });
+    assert.deepEqual(ours(seen), [
+      { method: "log", args: [`[worker] acquisition failed job=${jobId.slice(0, 8)} family=direct stage=acquisition code=NETWORK_ERROR cause=http_403`] },
+    ]);
+    const text = JSON.stringify(ours(seen));
+    for (const needle of ["SECRET-PATH", "TOP-SECRET-TOKEN", "sig=", "cdn.example", jobId]) {
+      assert.equal(text.includes(needle), false, needle);
+    }
+  });
+
+  it("a stall: one line with the watchdog's own stage, and no cause", async () => {
+    const vt = virtualTime();
+    const seenSource = { sinks: [] as AcquisitionActivitySink[], aborted: 0 };
+    const source = stallingSource(seenSource);
+    const { value: jobId, seen } = await withRecordedConsole(async () => {
+      const runtime = await boot(makeConfig(join(root, "state"), await reservePort()), {
+        objectStoreWriter: new MemoryWriter(),
+        acquisitionInactivityTime: { clock: vt.clock, timers: vt.timers },
+        executorDeps: {
+          analyze: async () => directMetadata(),
+          availableWorkDirBytes: async () => Number.MAX_SAFE_INTEGER,
+          downloadOriginal: (_url, ctx) => source(ctx),
+        },
+      });
+      const id = createdJobId(runtime);
+      runtime.wakeQueue();
+      await waitFor(() => seenSource.sinks.length === 1, "the acquisition to start");
+      vt.advance(WINDOW);
+      await waitFor(() => runtime.store.getJob(id)!.status === "failed", "the stall to be recorded");
+      await waitFor(() => runtime.executor.activeJobCount === 0, "the execution to unwind");
+      assertFailedAt(runtime, id, "Download stalled");
+      return id;
+    });
+    assert.deepEqual(ours(seen), [
+      { method: "log", args: [`[worker] acquisition failed job=${jobId.slice(0, 8)} family=direct stage=inactivity code=TIMEOUT cause=unknown`] },
+    ]);
   });
 });

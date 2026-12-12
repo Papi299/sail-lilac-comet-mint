@@ -2404,6 +2404,9 @@ describe("split download: no media processing during acquisition (§3/§49/§50/
       "../../lib/errors.ts",
       "../../lib/security/ssrf.server.ts",
       "../../services/downloads/acquisition-activity.ts",
+      // VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001:
+      // the closed private cause vocabulary — pure, no I/O, no media work.
+      "../../services/downloads/acquisition-failure-cause.ts",
       "../../services/processing/process-runner.server.ts",
       "../runtime/ytdlp-runtime.server.ts",
       "./format-plan.ts",
