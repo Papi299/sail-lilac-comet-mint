@@ -15,6 +15,11 @@ import {
   type AcquisitionActivitySink,
 } from "../../services/downloads/acquisition-activity.ts";
 import {
+  httpStatusCause,
+  withAcquisitionFailureCause,
+  type AcquisitionFailureCause,
+} from "../../services/downloads/acquisition-failure-cause.ts";
+import {
   YTDLP_PROBE_TIMEOUT_MS,
   YTDLP_RUNTIME,
   buildYtdlpEnvironment,
@@ -676,6 +681,19 @@ export function classifyDownloadFailure(raw: string): AppError["code"] {
   if (text.includes("timed out") || text.includes("timeout")) {
     return "TIMEOUT";
   }
+  // VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001: a run
+  // whose every error the pinned release reported as its OWN local file work —
+  // and as nothing else — failed in the Worker's workspace, not at the source:
+  // PROCESSING_FAILED, the code every other local workspace failure already
+  // uses. Before this, an open or write failure fell through to
+  // EXTRACTION_FAILED, and an escaped storage error matched "unable to
+  // download" below as NETWORK_ERROR. Checked after every rule above, so
+  // TOO_LARGE, FORMAT_UNAVAILABLE, VIDEO_UNAVAILABLE, the LD-3d exhausted-retry
+  // rule and TIMEOUT keep exactly what they decided; mixed or contradictory
+  // evidence is not local I/O (see `diagnoseDownloadFailure`).
+  if (diagnoseDownloadFailure(raw) === "local_io") {
+    return "PROCESSING_FAILED";
+  }
   if (
     text.includes("unable to download") ||
     text.includes("connection refused") ||
@@ -686,6 +704,117 @@ export function classifyDownloadFailure(raw: string): AppError["code"] {
     return "NETWORK_ERROR";
   }
   return "EXTRACTION_FAILED";
+}
+
+// ── Failure diagnosis (VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001)
+//
+// Every structure below is one the pinned release prints itself, matched
+// against ONE whole lower-cased `ERROR: ` line of stderr, anchored at both
+// ends where the structure has a fixed end. Upstream text cannot start a line
+// on its own: a reason phrase, a host or a path only ever appears INSIDE a
+// structure, and only the status number of an HTTP error is read from one.
+
+/**
+ * The pinned release's own LOCAL file-access failures, as the whole line
+ * begins. Each is printed by a local file operation and by nothing that reads
+ * the network, so any errno qualifies:
+ *
+ *   `unable to open for writing: [Errno N] …`   HttpFD opening its `.part`;
+ *   `unable to write data: [Errno N] …`         HttpFD writing a received block;
+ *   `Unable to rename file: [Errno N] …` and
+ *   `Unable to remove file: [Errno N] …`        the downloader's file-access
+ *                                               retry wrapper, with or without
+ *                                               its "Giving up" suffix.
+ */
+const PINNED_LOCAL_FILE_FAILURE_LINE =
+  /^error: (?:unable to open for writing|unable to write data|unable to (?:rename|remove) file): \[errno \d{1,4}\] /;
+
+/**
+ * An `OSError` that escaped the pinned downloader, reported as
+ * `Unable to download video: [Errno N] …` — the flush of a `.part` at close,
+ * for one. The pinned networking layer raises every transport failure as a
+ * `TransportError` (`unable to download video data: …`), never as this. Read
+ * as local I/O ONLY for the storage errnos, which Linux and macOS number alike:
+ * EIO (5), EFBIG (27) and ENOSPC (28). EPERM and EACCES stay out on purpose:
+ * on Linux a local firewall rule refuses a connection with them.
+ */
+const PINNED_ESCAPED_STORAGE_FAILURE_LINE = /^error: unable to download video: \[errno (?:5|27|28)\] /;
+
+/** The pinned `ContentTooShortError` report. */
+const PINNED_CONTENT_TOO_SHORT_LINE = /^error: content too short \(expected \d+ bytes and served \d+\)$/;
+
+/** A fragment run's consequence of the error reported before it — never a cause of its own. */
+const PINNED_FRAGMENT_ABORT_LINE = /^error: fragment \d+ not found, unable to continue$/;
+
+/** The exhausted-retry report (LD-3d, above); with a single attempt it has no "Giving up" suffix. */
+const PINNED_EXHAUSTED_RETRY_ERROR_LINE = /^error: \[download\] got error: (.+?)(?:\. giving up after \d+ retries)?$/;
+
+/** A `TransportError` or `HTTPError` the pinned networking layer raised during the download. */
+const PINNED_TRANSPORT_FAILURE_LINE = /^error: unable to download video data: (.+)$/;
+
+/** `HTTP Error <status>: <reason>`: the status is read, the server's reason phrase never is. */
+const PINNED_HTTP_ERROR_TEXT = /^http error (\d{3}): /;
+/** glibc's and macOS's resolver failures, as Python renders a `gaierror`. */
+const PINNED_DNS_FAILURE_TEXT =
+  /^\[errno -?\d{1,4}\] (?:name or service not known|temporary failure in name resolution|no address associated with hostname|non-recoverable failure in name resolution|nodename nor servname provided, or not known)$/;
+const PINNED_CONNECT_FAILURE_TEXT = /^\[errno \d{1,4}\] (?:connection refused|network is unreachable|no route to host|host is down)$/;
+const PINNED_RESET_TEXT = /^(?:\[errno \d{1,4}\] connection reset by peer|remote end closed connection without response)$/;
+/** Python's `ssl.SSLError` rendering, `[SSL: REASON] … (_ssl.c:N)`. */
+const PINNED_TLS_FAILURE_TEXT = /^\[ssl(?:: [a-z0-9_]+)?\] .*\(_ssl\.c:\d+\)$/;
+/** The pinned `ContentTooShortError` and `IncompleteRead` texts. */
+const PINNED_SHORT_READ_TEXT = /^(?:downloaded \d+ bytes, expected \d+ bytes|\d+ bytes read(?:, \d+ more expected)?)$/;
+/** A socket operation's own timeout: never a status, whatever its reason phrase says. */
+const PINNED_SOCKET_TIMEOUT_TEXT =
+  /^(?:timed out|the read operation timed out|the write operation timed out|_ssl\.c:\d+: the handshake operation timed out|\[errno \d{1,4}\] (?:operation|connection) timed out)$/;
+
+/** The cause one transport error's text states, or `unknown`. An HTTP status decides first, by number. */
+function causeOfPinnedErrorText(text: string): AcquisitionFailureCause {
+  const http = PINNED_HTTP_ERROR_TEXT.exec(text);
+  if (http !== null) return httpStatusCause(Number(http[1]));
+  if (PINNED_DNS_FAILURE_TEXT.test(text)) return "dns";
+  if (PINNED_CONNECT_FAILURE_TEXT.test(text)) return "connect";
+  if (PINNED_RESET_TEXT.test(text)) return "reset";
+  if (PINNED_TLS_FAILURE_TEXT.test(text)) return "tls";
+  if (PINNED_SHORT_READ_TEXT.test(text)) return "short_read";
+  if (PINNED_SOCKET_TIMEOUT_TEXT.test(text)) return "socket_timeout";
+  return "unknown";
+}
+
+/** The cause one `ERROR: ` line states; `null` for a consequence line that states none. */
+function causeOfPinnedErrorLine(line: string): AcquisitionFailureCause | null {
+  if (PINNED_LOCAL_FILE_FAILURE_LINE.test(line) || PINNED_ESCAPED_STORAGE_FAILURE_LINE.test(line)) {
+    return "local_io";
+  }
+  if (PINNED_CONTENT_TOO_SHORT_LINE.test(line)) return "short_read";
+  if (PINNED_FRAGMENT_ABORT_LINE.test(line)) return null;
+  const text = PINNED_EXHAUSTED_RETRY_ERROR_LINE.exec(line)?.[1] ?? PINNED_TRANSPORT_FAILURE_LINE.exec(line)?.[1];
+  return text === undefined ? "unknown" : causeOfPinnedErrorText(text);
+}
+
+/**
+ * The closed private cause of a failed run, read from its STDERR alone — the
+ * same input, and the same rules of use, as `classifyDownloadFailure`: the text
+ * goes in, a closed token comes out, and nothing of the text is kept.
+ *
+ * Each `ERROR: ` line states one cause (an unrecognized line states `unknown`,
+ * a consequence line none); every other line is ignored. EXACTLY one distinct
+ * cause across the run is the run's cause. None, or two that disagree — a
+ * genuine mixture, or an adversarial line beside a real one — is `unknown`:
+ * a cause is never chosen between contradictory reports.
+ */
+export function diagnoseDownloadFailure(raw: string): AcquisitionFailureCause {
+  const causes = new Set<AcquisitionFailureCause>();
+  for (const physical of raw.split("\n")) {
+    // The pinned release prints `ERROR: \r[download] …`: the CR is formatting.
+    const line = physical.replaceAll("\r", "").toLowerCase();
+    if (!line.startsWith("error: ")) continue;
+    const cause = causeOfPinnedErrorLine(line);
+    if (cause === null) continue;
+    causes.add(cause);
+    if (causes.size > 1) return "unknown";
+  }
+  const [only] = causes;
+  return only ?? "unknown";
 }
 
 // ── The pinned `--max-filesize` refusal ──────────────────────────────────────
@@ -1823,8 +1952,12 @@ async function runMonitoredAcquisition(opts: {
     // URL and upstream-controlled strings, so it must never steer a failure
     // code. Both streams are read only in this function — stdout through
     // `isPinnedMaxFilesizeRefusal` — and then dropped with the RunResult:
-    // never logged, persisted, attached to the thrown error, or returned.
-    throw new AppError(classifyDownloadFailure(result.stderr));
+    // never logged, persisted, attached to the thrown error, or returned. The
+    // closed cause travels beside the error, never inside it.
+    throw withAcquisitionFailureCause(
+      new AppError(classifyDownloadFailure(result.stderr)),
+      diagnoseDownloadFailure(result.stderr),
+    );
   }
 
   // ── a zero exit that is the pinned downloader's size refusal ─────────────

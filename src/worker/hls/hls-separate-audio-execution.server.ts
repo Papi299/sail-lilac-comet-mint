@@ -21,6 +21,7 @@ import {
 import {
   CLEAR_HLS_ACQUISITION_ERROR_CODES,
   CLEAR_HLS_PREFLIGHT_ERROR_CODES,
+  withClearHlsAcquisitionFailureCause,
 } from "./hls-execution.server.ts";
 import { ClearHlsPreflightError, preflightClearHlsMediaPlaylist } from "./hls-preflight.server.ts";
 import { parseAcquiredFmp4Artifact, type ClearHlsProcessedMp4 } from "./hls-processing.server.ts";
@@ -105,7 +106,10 @@ function preflightAppError(err: unknown): AppError {
 
 function acquisitionAppError(err: unknown): AppError {
   if (err instanceof ClearHlsAcquisitionError) {
-    return new AppError(mappedCode(CLEAR_HLS_ACQUISITION_ERROR_CODES, err.reason));
+    return withClearHlsAcquisitionFailureCause(
+      new AppError(mappedCode(CLEAR_HLS_ACQUISITION_ERROR_CODES, err.reason)),
+      err.reason,
+    );
   }
   return new AppError("PROCESSING_FAILED");
 }

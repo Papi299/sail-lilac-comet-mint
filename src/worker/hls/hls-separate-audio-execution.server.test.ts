@@ -12,8 +12,11 @@ import {
   SEPARATE_VIDEO_FMP4_FILE_NAME,
   hlsV1EffectiveAggregateLimitBytes,
   type ClearHlsAcquiredFmp4,
+  type ClearHlsAcquisitionFailure,
   type ClearHlsAcquisitionProgress,
 } from "./hls-fragment-acquisition.server.ts";
+import { CLEAR_HLS_ACQUISITION_ERROR_CODES, CLEAR_HLS_ACQUISITION_FAILURE_CAUSES } from "./hls-execution.server.ts";
+import { acquisitionFailureCauseOf } from "@/services/downloads/acquisition-failure-cause";
 import { ClearHlsPreflightError, type ClearHlsAcquisitionPlan } from "./hls-preflight.server.ts";
 import {
   acquireSelectedSeparateHlsMedia,
@@ -516,6 +519,42 @@ describe("separate-audio orchestration: structure", () => {
   it("names no master proof and no yt-dlp facility", () => {
     for (const forbidden of ["hls-master-", "manifest", "yt-dlp", "ytdlp", "runProcess"]) {
       assert.equal(code.includes(forbidden), false, forbidden);
+    }
+  });
+});
+
+describe("separate-audio acquisition: the private diagnostic cause (VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001)", () => {
+  async function errorOf(run: Promise<unknown>): Promise<AppError> {
+    try {
+      await run;
+    } catch (err) {
+      assert.ok(err instanceof AppError, `expected an AppError, got ${String(err)}`);
+      return err;
+    }
+    assert.fail("succeeded");
+  }
+  const order = () => ({ plan: PLAN, workDir, signal: new AbortController().signal, downloadTimeLimitMs: DOWNLOAD_LIMIT_MS });
+
+  it("either half's refusal carries the SHARED table's cause beside its unchanged code", async () => {
+    for (const failAt of ["acquire-video", "acquire-audio"] as const) {
+      for (const reason of Object.keys(CLEAR_HLS_ACQUISITION_FAILURE_CAUSES) as ClearHlsAcquisitionFailure[]) {
+        const { impl } = primitives({ failAt, failWith: new ClearHlsAcquisitionError(reason) });
+        const err = await errorOf(acquireSelectedSeparateHlsMedia(order(), impl));
+        assert.equal(err.code, CLEAR_HLS_ACQUISITION_ERROR_CODES[reason], `${failAt} ${reason}`);
+        assert.equal(acquisitionFailureCauseOf(err), CLEAR_HLS_ACQUISITION_FAILURE_CAUSES[reason], `${failAt} ${reason}`);
+      }
+    }
+  });
+
+  it("a preflight refusal or an unexpected primitive error states no cause", async () => {
+    for (const [failAt, failWith] of [
+      ["preflight-audio", new ClearHlsPreflightError("network_error")],
+      ["acquire-audio", Object.assign(new Error(`EACCES: permission denied, open '${workDir}/x' ${AUDIO_URL}`), { code: "EACCES" })],
+    ] as const) {
+      const { impl } = primitives({ failAt, failWith });
+      const err = await errorOf(acquireSelectedSeparateHlsMedia(order(), impl));
+      assert.equal(acquisitionFailureCauseOf(err), "unknown", failAt);
+      assert.equal(String(err.message).includes("AUDIO_TOKEN"), false);
     }
   });
 });

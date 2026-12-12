@@ -21,6 +21,7 @@ import {
   type ClearHlsProcessedMp4,
 } from "./hls-processing.server.ts";
 import { observeAcquisitionSettlement, type AcquisitionActivitySink } from "@/services/downloads/acquisition-activity";
+import { withAcquisitionFailureCause, type AcquisitionFailureCause } from "@/services/downloads/acquisition-failure-cause";
 import type { WorkerErrorCode } from "@/shared/worker/errors";
 
 /**
@@ -228,6 +229,45 @@ export const CLEAR_HLS_ACQUISITION_ERROR_CODES: Readonly<
 });
 
 /**
+ * VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001: the
+ * PRIVATE diagnostic cause each HLS-3 refusal states, total over the same
+ * union as the code table above and pinned as data the same way. It never
+ * changes a code.
+ *
+ * Only `output_error` states one: the local aggregate could not be created,
+ * written or finalized, which is the Worker's own local I/O. Every other
+ * reason carries no typed transport evidence — no status number, no transport
+ * category — so it states none, and is `unknown`.
+ */
+export const CLEAR_HLS_ACQUISITION_FAILURE_CAUSES: Readonly<
+  Record<ClearHlsAcquisitionFailure, AcquisitionFailureCause>
+> = Object.freeze({
+  invalid_plan: "unknown",
+  output_error: "local_io",
+  destination_rejected: "unknown",
+  network_error: "unknown",
+  fragment_http_status: "unknown",
+  fragment_encoding: "unknown",
+  fragment_too_large: "unknown",
+  aggregate_too_large: "unknown",
+  timeout: "unknown",
+  cancelled: "unknown",
+});
+
+/**
+ * Records the cause `reason` states beside `error`, and returns `error`. A
+ * reason outside the union — a forged value — states `unknown`, fail-closed,
+ * exactly as the code lookup collapses it.
+ */
+export function withClearHlsAcquisitionFailureCause(error: AppError, reason: unknown): AppError {
+  const cause =
+    typeof reason === "string" && Object.prototype.hasOwnProperty.call(CLEAR_HLS_ACQUISITION_FAILURE_CAUSES, reason)
+      ? CLEAR_HLS_ACQUISITION_FAILURE_CAUSES[reason as ClearHlsAcquisitionFailure]
+      : "unknown";
+  return withAcquisitionFailureCause(error, cause);
+}
+
+/**
  * Look one closed reason up in a mapping table, fail-closed.
  *
  * The tables are total over their unions, so the `hasOwnProperty` guard is for
@@ -263,7 +303,10 @@ function preflightAppError(err: unknown): AppError {
 /** The HLS-3 counterpart, on the same terms. */
 function acquisitionAppError(err: unknown): AppError {
   if (err instanceof ClearHlsAcquisitionError) {
-    return new AppError(mappedCode(CLEAR_HLS_ACQUISITION_ERROR_CODES, err.reason));
+    return withClearHlsAcquisitionFailureCause(
+      new AppError(mappedCode(CLEAR_HLS_ACQUISITION_ERROR_CODES, err.reason)),
+      err.reason,
+    );
   }
   return new AppError("PROCESSING_FAILED");
 }
