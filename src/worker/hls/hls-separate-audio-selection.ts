@@ -69,7 +69,8 @@ export type ClearHlsSeparateAudioPlacements = Readonly<Record<string, ClearHlsSe
  * is mapped back to its pair by upstream index. So the two HLS families cannot
  * drift onto different rung boundaries, best-rung or tie-break semantics — the
  * one-rung-per-rendition rule, the `preset:best` unknown-height fallback and
- * lowest-upstream-index ties are all the existing function's.
+ * highest-upstream-index ties (the pinned runtime's most preferred rendition)
+ * are all the existing function's.
  *
  * A pair whose index repeats is not placeable (the analysis guarantees one pair
  * per raw row, and a repeat would make the mapping ambiguous): every pair

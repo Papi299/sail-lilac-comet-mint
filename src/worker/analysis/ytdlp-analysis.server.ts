@@ -718,7 +718,16 @@ type Candidate = {
    * instead of rebuilding it from the narrower `hasAudio` boolean.
    */
   readonly audioConstraint: GenericAudioConstraint;
-  /** Position in the upstream list. The final, fully deterministic tiebreak. */
+  /**
+   * Position in the upstream list. The final, fully deterministic tiebreak.
+   *
+   * The list is the pinned runtime's `-J` `formats`, which it sorts WORST
+   * FIRST: `YoutubeDL.sort_formats` sorts ascending by
+   * `FormatSorter.calculate_preference`, and its own `b`/`best` selector takes
+   * the LAST match (`matches[::-1]`). A higher index is therefore the
+   * runtime's more preferred format — which says nothing about perceptual
+   * quality or resolution, only about the runtime's own ordering.
+   */
   readonly index: number;
 };
 
@@ -1170,6 +1179,13 @@ function evaluateRawFormat(
  * size, then higher fps, then upstream position — total and deterministic, with
  * no reliance on sort stability.
  *
+ * Upstream position decides only a COMPLETE tie of everything above, and then
+ * the HIGHER index wins: the pinned runtime lists formats worst first (see
+ * `Candidate.index`), so the later of two otherwise equal candidates is the one
+ * it prefers — and the one its own `b*` atom would pick among rows matching the
+ * same execution selector. Preferring the earlier position picked the runtime's
+ * less preferred candidate (VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001).
+ *
  * "Known size" is the POLICY size (`limitSize`), approximation included, so
  * withholding estimates from presentation changed no source selection
  * (SOURCE-FILESIZE-ESTIMATE-DRIFT-001).
@@ -1209,7 +1225,7 @@ function compareCandidates(a: Candidate, b: Candidate): number {
     audioRank(a) - audioRank(b) ||
     (b.limitSize ?? 0) - (a.limitSize ?? 0) ||
     (b.fps ?? 0) - (a.fps ?? 0) ||
-    a.index - b.index
+    b.index - a.index
   );
 }
 

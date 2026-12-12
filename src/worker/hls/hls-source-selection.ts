@@ -274,7 +274,9 @@ export const CLEAR_HLS_SHADOW_BEST_PRESET_ID = "preset:best";
  *
  * `playlistUrl` is already statically accepted; `height` is already bounded;
  * `index` is the upstream position, which is the FINAL deterministic order for
- * otherwise equivalent candidates.
+ * otherwise equivalent candidates. The upstream list is the pinned runtime's
+ * `-J` `formats`, sorted WORST FIRST, so a higher index is the runtime's more
+ * preferred rendition — an ordering fact, not a quality claim.
  */
 export type ClearHlsShadowCandidate = {
   readonly playlistUrl: string;
@@ -299,13 +301,19 @@ function toSelection(c: ClearHlsShadowCandidate): ClearHlsMediaPlaylistSelection
   return Object.freeze({ playlistUrl: c.playlistUrl, height: c.height });
 }
 
-/** The deterministic winner of a set: lowest upstream position. */
-function firstInUpstreamOrder(
+/**
+ * The deterministic winner of a set: the HIGHEST upstream position, which is
+ * the pinned runtime's most preferred member (it lists formats worst first).
+ * The lowest position — the rule until
+ * VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001 — picked
+ * its least preferred one.
+ */
+function lastInUpstreamOrder(
   candidates: readonly ClearHlsShadowCandidate[],
 ): ClearHlsShadowCandidate | null {
   let winner: ClearHlsShadowCandidate | null = null;
   for (const c of candidates) {
-    if (winner === null || c.index < winner.index) winner = c;
+    if (winner === null || c.index > winner.index) winner = c;
   }
   return winner;
 }
@@ -352,8 +360,10 @@ export type ClearHlsShadowPlacements = Readonly<Record<string, ClearHlsShadowCan
  *                public ladder's own unknown-height fallback rather than
  *                dropping HLS video whole.
  *
- *   TIES         upstream position, and nothing else. Container, codec,
- *                bitrate and fps preferences are the mature progressive
+ *   TIES         upstream position, and nothing else: the HIGHEST index,
+ *                because the pinned runtime lists formats worst first, so the
+ *                last member of a rung is the one it prefers. Container,
+ *                codec, bitrate and fps preferences are the mature progressive
  *                ranking's business; HLS v1 keeps no such evidence in a
  *                selection, and inventing a parallel policy here would be a
  *                second ranking to keep in step for no present gain.
@@ -382,8 +392,8 @@ export function placeClearHlsShadowCandidates(
   // `preset:best`: the highest occupied rung, else the whole set.
   const topRung = rungs.find((rung) => atOrAbove(rung.minHeight).length > 0);
   const best = topRung
-    ? firstInUpstreamOrder(atOrAbove(topRung.minHeight))
-    : firstInUpstreamOrder(candidates);
+    ? lastInUpstreamOrder(atOrAbove(topRung.minHeight))
+    : lastInUpstreamOrder(candidates);
   if (best !== null && CLEAR_HLS_SHADOW_PRESET_ID_PATTERN.test(CLEAR_HLS_SHADOW_BEST_PRESET_ID)) {
     out[CLEAR_HLS_SHADOW_BEST_PRESET_ID] = place(best);
   }
@@ -396,7 +406,7 @@ export function placeClearHlsShadowCandidates(
       // Exactly this rung: a taller candidate belongs to a higher one only.
       return !rungs.some((r) => r.minHeight > rung.minHeight && height >= r.minHeight);
     });
-    const winner = firstInUpstreamOrder(inRung);
+    const winner = lastInUpstreamOrder(inRung);
     if (winner !== null) out[rung.id] = place(winner);
   }
 

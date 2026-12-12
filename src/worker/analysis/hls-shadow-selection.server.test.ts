@@ -303,15 +303,25 @@ describe("HLS-5 shadow ladder: the analyzer's own rung boundaries", () => {
     assert.equal(hlsSelections["preset:240"], undefined);
   });
 
-  it("resolves two renditions in one rung by upstream position", () => {
+  it("resolves two renditions in one rung by upstream position: the LATER, runtime-preferred one", () => {
     const { hlsSelections } = analyzeFormats(
       infoWith([
         hlsFormat({ format_id: "hls-a", height: 1080, url: hlsUrl("first") }),
         hlsFormat({ format_id: "hls-b", height: 1152, url: hlsUrl("second") }),
       ]),
     );
-    assert.equal(hlsSelections["preset:1080"]?.playlistUrl, hlsUrl("first"));
-    assert.equal(hlsSelections["preset:best"]?.playlistUrl, hlsUrl("first"));
+    assert.equal(hlsSelections["preset:1080"]?.playlistUrl, hlsUrl("second"));
+    assert.equal(hlsSelections["preset:best"]?.playlistUrl, hlsUrl("second"));
+
+    // Position alone, never height: reversed, the later row wins again.
+    const reversed = analyzeFormats(
+      infoWith([
+        hlsFormat({ format_id: "hls-b", height: 1152, url: hlsUrl("second") }),
+        hlsFormat({ format_id: "hls-a", height: 1080, url: hlsUrl("first") }),
+      ]),
+    ).hlsSelections;
+    assert.equal(reversed["preset:1080"]?.playlistUrl, hlsUrl("first"));
+    assert.equal(reversed["preset:best"]?.playlistUrl, hlsUrl("first"));
   });
 
   it("lets an unknown-height HLS rendition back preset:best alone", () => {

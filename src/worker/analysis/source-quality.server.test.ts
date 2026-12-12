@@ -44,7 +44,10 @@ import { analyzeDirectMedia } from "../execution/direct-media.server.ts";
  * HLS-7 is a deliberate delivery change, and it is carved out rather than
  * regenerated: `HLS_ACTIVATED` names the ONE scenario whose clear-HLS rows are
  * now delivered, and for it the golden record still pins everything the
- * progressive family owns (see `testdata/README.md`).
+ * progressive family owns (see `testdata/README.md`). The corrected final
+ * tiebreak (VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001)
+ * is carved out the same way: `UPSTREAM_PREFERENCE_TIES` names the exact
+ * complete-tie sources that moved to the later row.
  */
 
 const TESTDATA = join(import.meta.dirname, "testdata");
@@ -359,6 +362,73 @@ function withEstimateOnlySizesSuppressed(scenario: Scenario, golden: GoldenEntry
   return copy;
 }
 
+/**
+ * VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001 carve-out:
+ * preset ids whose source the analyzer chose on a COMPLETE ranking tie, which
+ * the corrected final tiebreak now resolves to the LATER upstream row — the
+ * pinned runtime lists formats worst first, so the later row is the one it
+ * prefers. In both scenarios it is the audio presets' extraction source: with
+ * no audio-only row, audio is extracted from the best muxed video row, and the
+ * two muxed rows tie in every ranked respect (height is not one of them).
+ *
+ * For exactly these ids the golden's three source identities — the selection's
+ * source, its plan's source and its selector — are compared with `to`
+ * substituted for `from`, after proving that the golden still holds `from`,
+ * that both rows exist and are identical in every ranked respect, and that
+ * `to` is the later row. Every other field of these scenarios, and every other
+ * scenario, is still compared with the golden record in full. The golden record
+ * is NOT regenerated.
+ */
+const UPSTREAM_PREFERENCE_TIES: Record<string, Readonly<{ ids: readonly string[]; from: string; to: string }>> = {
+  "case08-protected-unenumerated": { ids: ["preset:audio", "preset:mp3"], from: "p480", to: "p720" },
+  "case16-unknown-height-not-selected": { ids: ["preset:audio", "preset:mp3"], from: "p720", to: "nh" },
+};
+
+/** The raw fields every ranked respect is read from: equal fields, equal rank. */
+const RANKED_RAW_FIELDS = ["ext", "protocol", "vcodec", "acodec", "fps", "filesize", "filesize_approx"] as const;
+
+/**
+ * The golden record as the corrected tiebreak expects it: a deep copy with
+ * exactly the carved-out source identities moved from `from` to `to`.
+ * Scenarios not listed come back unchanged.
+ */
+function withUpstreamPreferenceTies(scenario: Scenario, golden: GoldenEntry): GoldenEntry {
+  const carve = UPSTREAM_PREFERENCE_TIES[scenario.name];
+  if (!carve) return golden;
+
+  const formats = (documentOf(scenario).formats ?? []) as Array<Record<string, unknown>>;
+  const fromIndex = formats.findIndex((f) => f.format_id === carve.from);
+  const toIndex = formats.findIndex((f) => f.format_id === carve.to);
+  assert.ok(fromIndex >= 0 && toIndex >= 0, `${scenario.name}: both rows exist in the fixture`);
+  assert.ok(toIndex > fromIndex, `${scenario.name}: the corrected winner is the LATER row`);
+  for (const field of RANKED_RAW_FIELDS) {
+    assert.deepEqual(formats[toIndex]![field], formats[fromIndex]![field], `${scenario.name}: tied on ${field}`);
+  }
+
+  const copy = structuredClone(golden) as GoldenEntry & {
+    selections: Record<string, GoldenSingleSelection>;
+    plans: Record<string, GoldenGenericPlan>;
+    selectors: Record<string, string[]>;
+  };
+  const fromAtom = `[format_id="${carve.from}"]`;
+  const toAtom = `[format_id="${carve.to}"]`;
+  for (const id of carve.ids) {
+    const selection = copy.selections[id];
+    const plan = copy.plans[id];
+    const selectors = copy.selectors[id];
+    assert.ok(selection && plan && selectors, `${scenario.name} ${id}: present in all three golden maps`);
+    assert.equal(selection.kind, "single", `${scenario.name} ${id}: a single-source selection`);
+    assert.equal(selection.source.formatId, carve.from, `${scenario.name} ${id}: the golden holds the historical row`);
+    assert.equal(plan.generic.source.formatId, carve.from, `${scenario.name} ${id}: so does its plan`);
+    assert.equal(selectors.length, 1, `${scenario.name} ${id}: one selector`);
+    assert.ok(selectors[0]!.includes(fromAtom), `${scenario.name} ${id}: so does its selector`);
+    selection.source.formatId = carve.to;
+    plan.generic.source.formatId = carve.to;
+    copy.selectors[id] = [selectors[0]!.replace(fromAtom, toAtom)];
+  }
+  return copy;
+}
+
 describe("P1 rendition inventory: the corpus", () => {
   it("the corpus and the golden record describe the same scenarios", () => {
     const names = CORPUS.map((s) => s.name);
@@ -368,6 +438,7 @@ describe("P1 rendition inventory: the corpus", () => {
     assert.ok(names.length >= 25, "the corpus must keep its breadth");
     for (const name of Object.keys(HLS_ACTIVATED)) assert.ok(names.includes(name), name);
     for (const name of Object.keys(ESTIMATE_ONLY_SIZE_SUPPRESSED)) assert.ok(names.includes(name), name);
+    for (const name of Object.keys(UPSTREAM_PREFERENCE_TIES)) assert.ok(names.includes(name), name);
   });
 
   it("the size carve-out names EXACTLY the golden sizes that were approximation-only", () => {
@@ -400,7 +471,12 @@ describe("P1 rendition inventory: the corpus", () => {
       it("presets, selections, execution plans and selectors are IDENTICAL to pre-P1", async () => {
         // SOURCE-FILESIZE-ESTIMATE-DRIFT-001: only the named approximation-only
         // sizes are expected as `null`; the historical record itself is unchanged.
-        const golden = withEstimateOnlySizesSuppressed(scenario, GOLDEN[scenario.name]!);
+        // VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001: only
+        // the named complete-tie sources are expected on the later row.
+        const golden = withUpstreamPreferenceTies(
+          scenario,
+          withEstimateOnlySizesSuppressed(scenario, GOLDEN[scenario.name]!),
+        );
         assert.equal(golden.ok, true, "every corpus scenario analyzed successfully before P1");
 
         const { video, selections, hlsSelections, separateHlsSelections } = await analyzeScenario(scenario);
@@ -736,9 +812,9 @@ describe("HLS-7 rendition inventory: admitted clear HLS is deliverable, and only
     assert.equal(sourceQualityOf(video).deliverableMaxHeight, 1080);
   });
 
-  it("an HLS rendition that loses its rung to an EARLIER HLS rendition is not_selected", async () => {
+  it("an HLS rendition that loses its rung to a LATER (runtime-preferred) HLS rendition is not_selected", async () => {
     const { video, hlsSelections } = await run(doc([hlsRow("first", 1080), hlsRow("second", 1080)]));
-    assert.equal(hlsSelections["preset:1080"]?.playlistUrl, HLS_URL("first"));
+    assert.equal(hlsSelections["preset:1080"]?.playlistUrl, HLS_URL("second"));
     assert.deepEqual(sourceQualityOf(video).withheld, [
       { reason: "not_selected", count: 1, maxObservedHeight: 1080 },
     ]);

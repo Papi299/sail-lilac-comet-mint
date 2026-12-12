@@ -230,4 +230,37 @@ sizes and nothing else. Every other field of those scenarios, and every other
 scenario, is compared in full: preset ids, upstream ids, plans, selectors and
 `sourceQuality`.
 
+### The VIDEOFETCH-GENERIC-SELECTION-CORRECTNESS-AND-FAILURE-DIAGNOSTICS-001 carve-out — still NOT regenerated
+
+A deliberate SELECTION correction, confined to complete ranking ties.
+
+**What changed.** The final tiebreak of the generic ranking, and of clear-HLS
+rung placement, now prefers the HIGHER upstream position. The pinned runtime
+sorts its `-J` `formats` worst first (`YoutubeDL.sort_formats`, ascending
+`FormatSorter.calculate_preference`), so of two candidates equal in every
+ranked respect the later one is the one it prefers. The lower position — the
+rule the golden record was generated under — picked its least preferred one.
+
+**What did not change.** Every ranked respect above the tiebreak: container,
+video codec, audio codec, known size (approximation included), fps,
+resolution buckets, proven-audio preference, and every admission rule.
+
+**Scenarios affected.** Two, both through the audio presets' extraction source.
+With no audio-only row, audio is extracted from the best muxed video row, and
+in both scenarios the two muxed rows tie in every ranked respect (height is
+not one of them):
+
+- `case08-protected-unenumerated`: `preset:audio` and `preset:mp3` move from
+  `p480` to `p720`;
+- `case16-unknown-height-not-selected`: `preset:audio` and `preset:mp3` move
+  from `p720` to `nh`.
+
+**How the test enforces it.** `source-quality.server.test.ts` names them in
+`UPSTREAM_PREFERENCE_TIES`. Before comparing, it proves that the golden still
+holds the earlier row in the selection, the plan and the selector; that both
+rows exist and are equal in every raw field a ranked respect is read from; and
+that the new source is the LATER row. Only then is the later row's id
+substituted, in exactly those three places. Every other field of those
+scenarios, and every other scenario, is compared in full.
+
 **The golden record is historical and MUST NOT be regenerated.**

@@ -287,10 +287,13 @@ describe("clear-HLS shadow ladder: deterministic placement", () => {
     assert.equal(map["preset:1440"], undefined);
   });
 
-  it("resolves a tie inside one rung by upstream position", () => {
-    const first = candidate({ height: 1080, index: 3, playlistUrl: `${SIGNED_URL}&pick=me` });
-    const later = candidate({ height: 1100, index: 9, playlistUrl: `${SIGNED_URL}&pick=no` });
-    for (const order of [[first, later], [later, first]]) {
+  it("resolves a tie inside one rung by upstream position: the HIGHEST index", () => {
+    // The pinned runtime lists formats worst first, so the higher index is the
+    // one it prefers — whatever order the candidates arrive in, and whatever
+    // their heights inside the rung.
+    const earlier = candidate({ height: 1100, index: 3, playlistUrl: `${SIGNED_URL}&pick=no` });
+    const later = candidate({ height: 1080, index: 9, playlistUrl: `${SIGNED_URL}&pick=me` });
+    for (const order of [[earlier, later], [later, earlier]]) {
       const map = buildClearHlsMediaPlaylistSelections(order, RUNGS);
       assert.equal(map["preset:1080"]?.playlistUrl, `${SIGNED_URL}&pick=me`);
       assert.equal(map["preset:best"]?.playlistUrl, `${SIGNED_URL}&pick=me`);
@@ -300,24 +303,25 @@ describe("clear-HLS shadow ladder: deterministic placement", () => {
   it("lets an unknown-height candidate back preset:best, and only that", () => {
     const map = buildClearHlsMediaPlaylistSelections(
       [
-        candidate({ height: null, index: 2, playlistUrl: `${SIGNED_URL}&u=late` }),
         candidate({ height: null, index: 1, playlistUrl: `${SIGNED_URL}&u=early` }),
+        candidate({ height: null, index: 2, playlistUrl: `${SIGNED_URL}&u=late` }),
       ],
       RUNGS,
     );
     assert.deepEqual(Object.keys(map), ["preset:best"]);
-    assert.equal(map["preset:best"]?.playlistUrl, `${SIGNED_URL}&u=early`);
+    assert.equal(map["preset:best"]?.playlistUrl, `${SIGNED_URL}&u=late`);
     assert.equal(map["preset:best"]?.height, null);
   });
 
   it("prefers a KNOWN-height candidate for preset:best over an unknown one", () => {
     // The fallback is exactly that — a fallback. A rung winner exists here, so
     // the unknown-height rendition must not take `preset:best` merely by being
-    // earlier in the document.
+    // LATER in the document — the position the upstream-order tie-break
+    // prefers, so only the rung rule can keep it out.
     const map = buildClearHlsMediaPlaylistSelections(
       [
-        candidate({ height: null, index: 0, playlistUrl: `${SIGNED_URL}&u=unknown` }),
         candidate({ height: 720, index: 1, playlistUrl: `${SIGNED_URL}&r=720` }),
+        candidate({ height: null, index: 2, playlistUrl: `${SIGNED_URL}&u=unknown` }),
       ],
       RUNGS,
     );

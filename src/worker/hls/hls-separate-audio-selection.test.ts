@@ -42,9 +42,16 @@ describe("separate-audio placement", () => {
   it("places one pair per rung and backs preset:best with the tallest", () => {
     const placed = placeClearHlsSeparateAudioPairs([pair(0, 720), pair(1, 1080), pair(2, 1080)], RUNGS);
     assert.deepEqual(Object.keys(placed).sort(), ["preset:1080", "preset:720", "preset:best"]);
-    assert.equal(placed["preset:1080"]!.index, 1, "lowest upstream index wins a tie");
-    assert.equal(placed["preset:best"]!.index, 1);
+    assert.equal(placed["preset:1080"]!.index, 2, "highest upstream index (the runtime's preferred) wins a tie");
+    assert.equal(placed["preset:best"]!.index, 2);
     assert.equal(placed["preset:720"]!.audioPlaylistUrl, "https://cdn.example.com/a/0.m3u8");
+
+    // The same with the shorter pair LAST, where upstream position alone would
+    // put it behind preset:best: only the best-rung rule keeps it out.
+    const shorterLast = placeClearHlsSeparateAudioPairs([pair(0, 1080), pair(1, 1080), pair(2, 720)], RUNGS);
+    assert.equal(shorterLast["preset:best"]!.index, 1);
+    assert.equal(shorterLast["preset:1080"]!.index, 1);
+    assert.equal(shorterLast["preset:720"]!.index, 2);
   });
 
   it("agrees with the muxed family's placement rung for rung", () => {
@@ -63,7 +70,7 @@ describe("separate-audio placement", () => {
   it("falls back to one unknown-height pair for preset:best, exactly as muxed HLS does", () => {
     const placed = placeClearHlsSeparateAudioPairs([pair(7, null), pair(4, null)], RUNGS);
     assert.deepEqual(Object.keys(placed), ["preset:best"]);
-    assert.equal(placed["preset:best"]!.index, 4);
+    assert.equal(placed["preset:best"]!.index, 7);
   });
 
   it("drops every pair that shares an upstream index, fail-closed", () => {

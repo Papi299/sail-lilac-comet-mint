@@ -363,7 +363,9 @@ describe("segmented DASH: every ordinary gate still applies, and reports its own
 });
 
 describe("segmented DASH: ranking adds no protocol preference", () => {
-  it("equal media facts: the EXISTING upstream-order tie-break decides, in both orders", () => {
+  it("equal media facts: the upstream-order tie-break decides, in both orders — the LATER row", () => {
+    // The later row is the pinned runtime's preferred one (it lists formats
+    // worst first), whichever protocol it has.
     const dash = dashVideo("dash-v1080", 1080, { filesize: 5_000_000 });
     const https = httpsVideoOnly("v1080", 1080, { filesize: 5_000_000 });
     const audio = httpsAudioOnly("a140");
@@ -372,19 +374,24 @@ describe("segmented DASH: ranking adds no protocol preference", () => {
       const value = build.selections["preset:1080"];
       return value?.kind === "split" ? value.pair.video.formatId : null;
     };
-    assert.equal(winner([dash, https, audio]), "dash-v1080");
-    assert.equal(winner([https, dash, audio]), "v1080");
+    assert.equal(winner([dash, https, audio]), "v1080");
+    assert.equal(winner([https, dash, audio]), "dash-v1080");
   });
 
   it("a real media fact still decides before protocol could: a larger known size wins either way", () => {
     const dash = dashVideo("dash-v1080", 1080, { filesize: 9_000_000 });
     const https = httpsVideoOnly("v1080", 1080, { filesize: 5_000_000 });
-    const { build } = analyzeGenericFormats([https, dash, httpsAudioOnly("a140")] as never, {
-      ffmpegAvailable: true,
-      maxFileSizeBytes: MAX,
-    });
-    const value = build.selections["preset:1080"];
-    assert.equal(value?.kind === "split" && value.pair.video.formatId, "dash-v1080");
+    // Both orders: in the first the larger row is also the later one; in the
+    // second it is EARLIER, where only the size rule — never the upstream-order
+    // tie-break — can pick it.
+    for (const formats of [[https, dash], [dash, https]]) {
+      const { build } = analyzeGenericFormats([...formats, httpsAudioOnly("a140")] as never, {
+        ffmpegAvailable: true,
+        maxFileSizeBytes: MAX,
+      });
+      const value = build.selections["preset:1080"];
+      assert.equal(value?.kind === "split" && value.pair.video.formatId, "dash-v1080");
+    }
   });
 });
 
