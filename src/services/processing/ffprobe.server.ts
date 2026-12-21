@@ -311,9 +311,18 @@ function probeStreamHeight(value: unknown): number | null {
 /**
  * ffprobe prints `nb_read_packets` as a decimal STRING. Only a plain
  * non-negative decimal of at most ten digits is accepted — no sign, no padding,
- * no exponent — and anything else fails the whole probe.
+ * no exponent — and any other PRESENT value fails the whole probe.
+ *
+ * An ABSENT key is zero read packets. With `-count_packets`, the accepted
+ * image's ffprobe prints the key only for a stream it read at least one packet
+ * of: in every zero-packet observation of the design record (an fMP4
+ * initialization map alone, the first kilobytes of a TS segment before its
+ * first audio packet, a TS stream whose every packet was removed) it OMITTED
+ * the key and never printed "0". Zero packets can never prove a stream, so
+ * reading the omission as zero only lets the proof name the real reason.
  */
 function parseReadPacketCount(value: unknown): number | null {
+  if (value === undefined) return 0;
   if (typeof value !== "string") return null;
   if (!/^(0|[1-9][0-9]{0,9})$/.test(value)) return null;
   return Number(value);
@@ -588,9 +597,10 @@ const FfprobeCountedDocumentSchema = z.object({
  * Exported for direct testing, like `parseProbeDocument`: it sees
  * attacker-shaped input. The family and stream-kind rules are exactly the
  * shape parser's — an unapproved family, no streams, or any stream that is not
- * plain video or audio fails the whole probe — and every stream must carry a
- * valid read-packet count, because a stream whose packets were not counted is a
- * stream nothing has been proven about.
+ * plain video or audio fails the whole probe — and a stream's read-packet
+ * count, when present, must be valid. An absent count is how ffprobe prints
+ * zero (see `parseReadPacketCount`), and zero packets prove nothing about a
+ * stream.
  */
 export function parsePacketProbeDocument(raw: string): LocalMediaPacketProbe {
   let json: unknown;

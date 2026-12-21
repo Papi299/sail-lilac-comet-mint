@@ -151,10 +151,32 @@ describe("packet-counted document parser", () => {
     assert.equal(probe.streams[1]!.packets, 0);
   });
 
-  it("fails the whole probe when any stream's count is missing or malformed", async () => {
-    for (const value of [undefined, 48, "-1", "01", "1e3", " 1", "1.0", "12345678901", "", null]) {
-      const stream: Record<string, unknown> = { codec_type: "video", height: 1080 };
-      if (value !== undefined) stream.nb_read_packets = value;
+  it("reads an ABSENT count as zero read packets — how the accepted image's ffprobe prints zero", () => {
+    // The `streams` array below is VERBATIM what `/usr/bin/ffprobe` of the
+    // accepted Worker image printed with `-count_packets` for the first 1 MiB
+    // of a synthetic TS segment whose audio stream is declared but carries no
+    // packet: design record VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-
+    // COMPATIBILITY-DESIGN-001, `evidence/P-prefix/emptyaudio.json`
+    // (`tierP_packetsOn1MiBPrefix`; file sha256 f4b616042f386c11…, listed in
+    // that record's SHA256SUMS). That run asked for `stream=codec_type,
+    // nb_read_packets` only and kept the `streams` array alone, so the
+    // `programs` and `format` wrapper `counted()` adds is not part of it. The
+    // same record's prefix table never shows a printed "0" in 76 zero-packet
+    // observations: the key is simply absent.
+    const captured = [{ codec_type: "video", nb_read_packets: "39" }, { codec_type: "audio" }];
+    const probe = parsePacketProbeDocument(counted(captured));
+    assert.deepEqual(probe, {
+      family: "mpegts",
+      streams: [
+        { kind: "video", packets: 39, height: null },
+        { kind: "audio", packets: 0, height: null },
+      ],
+    });
+  });
+
+  it("fails the whole probe when any stream's count is PRESENT but malformed", async () => {
+    for (const value of [48, "-1", "01", "1e3", " 1", "1.0", "12345678901", "", null, "N/A"]) {
+      const stream: Record<string, unknown> = { codec_type: "video", height: 1080, nb_read_packets: value };
       await assertProcessingFailed(
         () => parsePacketProbeDocument(counted([stream, { codec_type: "audio", nb_read_packets: "3" }])),
         String(value),
