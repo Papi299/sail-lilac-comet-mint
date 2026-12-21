@@ -327,6 +327,9 @@ describe("proof-admitted clear HLS through the production composition", () => {
       ["first_resource_network_error", "transient", "NETWORK_ERROR"],
       ["candidate_deadline", "deadline", "TIMEOUT"],
       ["proof_local_failure", "local", "PROCESSING_FAILED"],
+      // VIDEOFETCH-PR134-PROOF-FAILURE-PATH-REMEDIATION-001: F2, then F1.
+      ["probe_local_failure", "local", "PROCESSING_FAILED"],
+      ["scratch_cleanup_failure", "local", "PROCESSING_FAILED"],
     ] as const) {
       for (const formatId of ["preset:1080", "preset:best"] as const) {
         const local = makeHarness();

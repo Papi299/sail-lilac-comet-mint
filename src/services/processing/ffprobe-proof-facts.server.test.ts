@@ -6,9 +6,11 @@ import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AppError } from "../../lib/errors.ts";
-import { setProcessRunnerTestHooks, type SpawnImpl } from "./process-runner.server.ts";
+import { config } from "../../lib/config.ts";
+import { AppError, ERROR_MESSAGES } from "../../lib/errors.ts";
+import { ProcessOutputLimitError, setProcessRunnerTestHooks, type SpawnImpl } from "./process-runner.server.ts";
 import {
+  LocalProbeFault,
   MAX_PROBE_STREAM_HEIGHT,
   buildOutputProbeArgs,
   buildPacketProbeArgs,
@@ -20,8 +22,11 @@ import {
   parseProbeDurationUs,
   probeLocalMedia,
   probeLocalMediaWithPacketCounts,
+  probeLocalMediaWithStartTime,
   resolveFfprobePath,
   type LocalMediaProbe,
+  type LocalProbeFaultKind,
+  type LocalProbeOptions,
 } from "./ffprobe.server.ts";
 
 /**
@@ -389,5 +394,220 @@ describe("probe entry points", () => {
       probeLocalMediaWithPacketCounts({ inputPath: file, workDir, family: "mpegts", timeoutMs: 5_000, signal: cancelled.signal }),
     );
     assert.equal(calls.length, 0);
+  });
+});
+
+// ── Local faults (VIDEOFETCH-PR134-PROOF-FAILURE-PATH-REMEDIATION-001, F2) ───
+
+/**
+ * The packet probe CLASSIFIES a failure that produced no verdict about the
+ * media as a `LocalProbeFault` with a closed `kind`; ffprobe's own refusal, an
+ * output ceiling, the timeout and cancellation are unchanged. Every other entry
+ * point throws exactly what it threw before. Every spawn here is scripted.
+ */
+describe("local probe faults: classified by the packet probe only (F2)", () => {
+  let workDir: string;
+  let file: string;
+  const configuredFfmpegPath = config.ffmpegPath;
+
+  beforeEach(async () => {
+    workDir = await mkdtemp(join(tmpdir(), "vf-probe-faults-"));
+    file = join(workDir, "first.ts");
+    await writeFile(file, "x");
+  });
+
+  afterEach(async () => {
+    config.ffmpegPath = configuredFfmpegPath;
+    setProcessRunnerTestHooks(null);
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  type Script =
+    | { readonly emitError: Error }
+    | { readonly throwOnSpawn: Error }
+    | { readonly unpiped: true }
+    | { readonly close: number | null; readonly stdout?: string }
+    | { readonly hang: true };
+
+  /**
+   * Scripts every ffprobe start. A `hang` child closes only when the runner
+   * signals it (timeout or cancellation), as a killed process would.
+   */
+  function scriptSpawn(script: Script): { readonly starts: number } {
+    const record = { starts: 0 };
+    const children = new Map<number, EventEmitter>();
+    const spawnImpl: SpawnImpl = () => {
+      record.starts += 1;
+      if ("throwOnSpawn" in script) throw script.throwOnSpawn;
+      const child = new EventEmitter() as EventEmitter & {
+        pid: number;
+        stdout: PassThrough | null;
+        stderr: PassThrough | null;
+        kill: () => boolean;
+      };
+      child.pid = 74_000 + record.starts;
+      child.stdout = "unpiped" in script ? null : new PassThrough();
+      child.stderr = "unpiped" in script ? null : new PassThrough();
+      child.kill = () => true;
+      children.set(child.pid, child);
+      queueMicrotask(() => {
+        if ("emitError" in script) child.emit("error", script.emitError);
+        else if ("close" in script) {
+          if (script.stdout !== undefined) child.stdout!.write(script.stdout);
+          child.emit("close", script.close);
+        }
+      });
+      return child as unknown as ChildProcess;
+    };
+    setProcessRunnerTestHooks({
+      spawn: spawnImpl,
+      platform: "linux",
+      processKill: (pid) => {
+        const child = children.get(Math.abs(pid));
+        queueMicrotask(() => child?.emit("close", null));
+        return true;
+      },
+    });
+    return record;
+  }
+
+  function options(overrides: Partial<LocalProbeOptions> = {}): LocalProbeOptions {
+    return { inputPath: file, workDir, family: "mpegts", timeoutMs: 5_000, ...overrides };
+  }
+
+  async function failureOf(run: () => Promise<unknown>): Promise<unknown> {
+    try {
+      await run();
+    } catch (err) {
+      return err;
+    }
+    assert.fail("the probe resolved");
+  }
+
+  function assertFault(err: unknown, kind: LocalProbeFaultKind): void {
+    assert.ok(err instanceof LocalProbeFault, `expected LocalProbeFault(${kind}), got ${String(err)}`);
+    assert.ok(err instanceof AppError, "callers that read only the code see PROCESSING_FAILED");
+    assert.equal(err.code, "PROCESSING_FAILED");
+    assert.equal(err.kind, kind);
+    assert.equal(err.name, "LocalProbeFault");
+    assert.equal(err.message, ERROR_MESSAGES.PROCESSING_FAILED, "the fallback message, nothing else");
+    assert.deepEqual(Object.keys(err).sort(), ["code", "kind", "name", "status"], "no cause, path or output");
+    const rendered = JSON.stringify(err) + String(err);
+    for (const secret of [workDir, file, "ffprobe", "ENOENT", "EACCES", "synthetic"]) {
+      assert.equal(rendered.includes(secret), false, `the fault carries no ${secret}`);
+    }
+  }
+
+  /** A media verdict or a stop: an AppError that is NOT a local fault. */
+  function assertNotFault(err: unknown, code: "PROCESSING_FAILED" | "TIMEOUT"): void {
+    assert.ok(err instanceof AppError, `expected AppError, got ${String(err)}`);
+    assert.equal(err instanceof LocalProbeFault, false, String(err));
+    assert.equal(err.code, code);
+  }
+
+  it("executable: an FFmpeg path that cannot name an ffprobe is LocalProbeFault(executable), with no start", async () => {
+    const spawned = scriptSpawn({ close: 0, stdout: "{}" });
+    for (const ffmpegPath of ["ffmpeg", "", "   ", "./bin/ffmpeg"]) {
+      config.ffmpegPath = ffmpegPath;
+      assertFault(await failureOf(() => probeLocalMediaWithPacketCounts(options())), "executable");
+    }
+    assert.equal(spawned.starts, 0);
+  });
+
+  it("spawn: a start failure is LocalProbeFault(spawn) — the error event, a throwing spawn, unpiped stdio", async () => {
+    const scripts: readonly Script[] = [
+      { emitError: Object.assign(new Error("spawn /x/ffprobe ENOENT (synthetic)"), { code: "ENOENT", syscall: "spawn" }) },
+      { emitError: Object.assign(new Error("spawn EACCES (synthetic)"), { code: "EACCES", syscall: "spawn" }) },
+      { throwOnSpawn: new TypeError("synthetic invalid spawn argument") },
+      { unpiped: true },
+    ];
+    for (const script of scripts) {
+      const spawned = scriptSpawn(script);
+      assertFault(await failureOf(() => probeLocalMediaWithPacketCounts(options())), "spawn");
+      assert.equal(spawned.starts, 1, "the start was attempted");
+      setProcessRunnerTestHooks(null);
+    }
+  });
+
+  it("filesystem: an input that is not a contained regular file is LocalProbeFault(filesystem), with no start", async () => {
+    const spawned = scriptSpawn({ close: 0, stdout: "{}" });
+    const escape = join(workDir, "escape.ts");
+    await symlink("/etc/hosts", escape);
+    for (const inputPath of [join(workDir, "missing.ts"), workDir, escape, "http://example.com/v.ts"]) {
+      assertFault(await failureOf(() => probeLocalMediaWithPacketCounts(options({ inputPath }))), "filesystem");
+    }
+    assert.equal(spawned.starts, 0);
+  });
+
+  it("terminated: an exit on a signal the runner did not send is LocalProbeFault(terminated)", async () => {
+    const spawned = scriptSpawn({ close: null });
+    assertFault(await failureOf(() => probeLocalMediaWithPacketCounts(options())), "terminated");
+    assert.equal(spawned.starts, 1);
+  });
+
+  it("internal: an invalid timeout or family is LocalProbeFault(internal), with no start", async () => {
+    const spawned = scriptSpawn({ close: 0, stdout: "{}" });
+    for (const overrides of [{ timeoutMs: 0 }, { timeoutMs: Number.NaN }, { timeoutMs: 1.5 }, { family: "bogus" as LocalProbeOptions["family"] }]) {
+      assertFault(await failureOf(() => probeLocalMediaWithPacketCounts(options(overrides))), "internal");
+    }
+    assert.equal(spawned.starts, 0);
+  });
+
+  it("keeps every media verdict and every stop: refusal, ceiling, unreadable document, timeout, cancellation", async () => {
+    // ffprobe RAN and refused the input.
+    scriptSpawn({ close: 1, stdout: "{}" });
+    assertNotFault(await failureOf(() => probeLocalMediaWithPacketCounts(options())), "PROCESSING_FAILED");
+    // ffprobe ran and printed something the parser refuses.
+    scriptSpawn({ close: 0, stdout: "not json" });
+    assertNotFault(await failureOf(() => probeLocalMediaWithPacketCounts(options())), "PROCESSING_FAILED");
+    // ffprobe ran and overflowed its output ceiling.
+    scriptSpawn({ close: 0, stdout: "x".repeat(70_000) });
+    const ceiling = await failureOf(() => probeLocalMediaWithPacketCounts(options()));
+    assert.ok(ceiling instanceof ProcessOutputLimitError, String(ceiling));
+    assertNotFault(ceiling, "PROCESSING_FAILED");
+    // The probe's own deadline.
+    scriptSpawn({ hang: true });
+    assertNotFault(await failureOf(() => probeLocalMediaWithPacketCounts(options({ timeoutMs: 30 }))), "TIMEOUT");
+    // Cancellation, before and during the run.
+    const before = new AbortController();
+    before.abort();
+    const early = await failureOf(() => probeLocalMediaWithPacketCounts(options({ signal: before.signal })));
+    assertNotFault(early, "PROCESSING_FAILED");
+    assert.equal((early as AppError).message, "Download was cancelled.");
+    scriptSpawn({ hang: true });
+    const during = new AbortController();
+    const running = failureOf(() => probeLocalMediaWithPacketCounts(options({ signal: during.signal })));
+    setTimeout(() => during.abort(), 10);
+    const late = await running;
+    assertNotFault(late, "PROCESSING_FAILED");
+    assert.equal((late as AppError).message, "Download was cancelled.");
+  });
+
+  it("every other entry point throws exactly what it threw before: never a LocalProbeFault", async () => {
+    const shape = (o: LocalProbeOptions) => probeLocalMedia({ ...o, family: "iso-bmff" });
+    const facts = (o: LocalProbeOptions) => probeLocalMedia({ ...o, family: "iso-bmff", outputFacts: true });
+    const timed = (o: LocalProbeOptions) => probeLocalMediaWithStartTime({ ...o, family: "iso-bmff" });
+    for (const [label, entry] of [["shape", shape], ["output facts", facts], ["start time", timed]] as const) {
+      // A start failure passes through BY IDENTITY, as it always did.
+      const startFailure = Object.assign(new Error("spawn ENOENT (synthetic)"), { code: "ENOENT", syscall: "spawn" });
+      scriptSpawn({ emitError: startFailure });
+      assert.equal(await failureOf(() => entry(options())), startFailure, `${label}: the raw start error`);
+      const thrown = new TypeError("synthetic invalid spawn argument");
+      scriptSpawn({ throwOnSpawn: thrown });
+      assert.equal(await failureOf(() => entry(options())), thrown, `${label}: the raw spawn exception`);
+      scriptSpawn({ unpiped: true });
+      const unpiped = await failureOf(() => entry(options()));
+      assert.equal(unpiped instanceof AppError, false, `${label}: the runner's own unpiped error`);
+      assert.equal((unpiped as Error).message, "subprocess stdio was not piped");
+      // The others stay the plain PROCESSING_FAILED they always were.
+      scriptSpawn({ close: null });
+      assertNotFault(await failureOf(() => entry(options())), "PROCESSING_FAILED");
+      assertNotFault(await failureOf(() => entry(options({ timeoutMs: 0 }))), "PROCESSING_FAILED");
+      assertNotFault(await failureOf(() => entry(options({ inputPath: join(workDir, "missing.ts") }))), "PROCESSING_FAILED");
+      config.ffmpegPath = "ffmpeg";
+      assertNotFault(await failureOf(() => entry(options())), "PROCESSING_FAILED");
+      config.ffmpegPath = configuredFfmpegPath;
+      setProcessRunnerTestHooks(null);
+    }
   });
 });

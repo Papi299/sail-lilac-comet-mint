@@ -5,11 +5,14 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, s
 import type { IncomingHttpHeaders } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { open } from "node:fs/promises";
+import { open, rm } from "node:fs/promises";
 import { inspect } from "node:util";
+import { EventEmitter } from "node:events";
+import type { ChildProcess } from "node:child_process";
+import { config } from "@/lib/config";
 import { AppError } from "@/lib/errors";
 import {
   setSafeHttpTestHooks,
@@ -18,10 +21,18 @@ import {
   type SafeRequestOnce,
 } from "@/lib/security/safe-http.server.ts";
 import {
+  LocalProbeFault,
   MAX_PROBE_STREAM_HEIGHT,
+  probeLocalMediaWithPacketCounts,
   type LocalMediaPacketProbe,
+  type LocalProbeFaultKind,
   type LocalProbeOptions,
 } from "@/services/processing/ffprobe.server";
+import {
+  ProcessOutputLimitError,
+  setProcessRunnerTestHooks,
+  type SpawnImpl,
+} from "@/services/processing/process-runner.server";
 import { DEFAULT_MAX_FILE_SIZE_BYTES } from "@/shared/media-limits";
 import { SOURCE_QUALITY_MAX_HEIGHT } from "@/shared/worker/contracts";
 import { STARTUP_WORKSPACE_FOOTPRINT, requiredWorkspaceBytes } from "../execution/workspace-capacity.ts";
@@ -42,13 +53,17 @@ import {
   MUXED_AUDIO_PROOF_POLICY,
   MUXED_AUDIO_PROOF_SCRATCH_MAX_BYTES,
   MUXED_AUDIO_PROOF_SCRATCH_PREFIX,
+  MUXED_AUDIO_PROOF_SCRATCH_REMOVAL_ATTEMPTS,
+  MUXED_AUDIO_PROOF_SCRATCH_REMOVAL_PAUSE_MS,
   MUXED_AUDIO_PROOF_WORKER_CONCURRENCY,
   candidateCapOutcome,
   conflictingResolutionClaimsOutcome,
+  createProofScratchLedger,
   createProofSlotGate,
   decideMuxedAudioProof,
   muxedAudioProofRefusalCode,
   proveMuxedHlsAudio,
+  scratchCleanupFailureOutcome,
   type MuxedAudioProofCandidate,
   type MuxedAudioProofDeps,
   type MuxedAudioProofInconclusiveReason,
@@ -56,6 +71,7 @@ import {
   type MuxedAudioProofPolicy,
   type MuxedAudioProofRequestFn,
   type MuxedAudioProofResult,
+  type ProofScratchLedger,
   type ProofSlotGate,
 } from "./hls-muxed-audio-proof.server.ts";
 
@@ -188,6 +204,10 @@ type Served = {
 type World = {
   readonly root: string;
   readonly gate: ProofSlotGate;
+  /** This world's own residue record, so no test can leave residue for another. */
+  readonly ledger: ProofScratchLedger;
+  /** One removal attempt; `null` keeps the Product's own forced recursive `rm`. */
+  remove: ((dir: string) => Promise<void>) | null;
   readonly preflightCalls: { readonly playlistUrl: string; readonly timeoutMs: number | undefined }[];
   readonly requests: { readonly url: string; readonly timeoutMs: number; readonly maxRedirects: number }[];
   readonly probes: {
@@ -207,16 +227,25 @@ beforeEach(() => {
   scratchRoots = [];
 });
 
+/** Makes every directory under `dir` writable again, so a locked test entry can be removed. */
+function unlockTree(dir: string): void {
+  try {
+    chmodSync(dir, 0o700);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) unlockTree(join(dir, entry.name));
+    }
+  } catch {
+    // already gone
+  }
+}
+
 afterEach(() => {
   setSafeHttpTestHooks(null);
+  setProcessRunnerTestHooks(null);
   for (const root of scratchRoots) {
     // Deterministic cleanup is asserted inside each test; this only keeps the
     // host clean when an assertion failed first.
-    try {
-      chmodSync(root, 0o700);
-    } catch {
-      // already gone
-    }
+    unlockTree(root);
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -227,6 +256,8 @@ function newWorld(overrides: Partial<Pick<World, "plan" | "routes" | "probe">> =
   return {
     root,
     gate: createProofSlotGate(1),
+    ledger: createProofScratchLedger(),
+    remove: null,
     preflightCalls: [],
     requests: [],
     probes: [],
@@ -265,6 +296,8 @@ function depsFor(world: World, policy?: Partial<MuxedAudioProofPolicy>): MuxedAu
     },
     scratchRoot: async () => world.root,
     gate: world.gate,
+    scratchLedger: world.ledger,
+    ...(world.remove === null ? {} : { removeScratch: (dir: string) => world.remove!(dir) }),
     ...(policy === undefined ? {} : { policy }),
   };
 }
@@ -324,6 +357,7 @@ function assertInconclusive(
 function assertNoResidue(world: World, result?: MuxedAudioProofResult): void {
   assert.deepEqual(scratchEntries(world), [], "no scratch may outlive the proof");
   assert.deepEqual(world.gate.stats(), { active: 0, waiting: 0 }, "the proof slot is released");
+  assert.equal(world.ledger.outstanding(), 0, "nothing is recorded as residue");
   if (result !== undefined) assert.equal(result.accounting.scratchRemoved, true);
 }
 
@@ -399,7 +433,22 @@ describe("muxed-audio proof: the closed outcome vocabulary", () => {
     const classes = new Set(Object.values(MUXED_AUDIO_PROOF_INCONCLUSIVE_CLASS));
     assert.deepEqual([...classes].sort(), ["access_denied", "budget", "cancelled", "deadline", "local", "transient"]);
     assert.ok(Object.isFrozen(MUXED_AUDIO_PROOF_INCONCLUSIVE_CLASS));
-    assert.equal(Object.keys(MUXED_AUDIO_PROOF_INCONCLUSIVE_CLASS).length, 22);
+    assert.equal(Object.keys(MUXED_AUDIO_PROOF_INCONCLUSIVE_CLASS).length, 24);
+  });
+
+  it("classes both failure-path reasons as LOCAL, which refuses as PROCESSING_FAILED (F1, F2)", () => {
+    const local = Object.entries(MUXED_AUDIO_PROOF_INCONCLUSIVE_CLASS)
+      .filter(([, failureClass]) => failureClass === "local")
+      .map(([reason]) => reason)
+      .sort();
+    assert.deepEqual(local, ["probe_local_failure", "proof_local_failure", "scratch_cleanup_failure"]);
+    assert.deepEqual(scratchCleanupFailureOutcome(), {
+      status: "inconclusive",
+      reason: "scratch_cleanup_failure",
+      failureClass: "local",
+    });
+    assert.ok(Object.isFrozen(scratchCleanupFailureOutcome()));
+    assert.equal(muxedAudioProofRefusalCode(scratchCleanupFailureOutcome()), "PROCESSING_FAILED");
   });
 
   it("refuses execution only for the deadline, transient and local classes (A1)", () => {
@@ -1108,29 +1157,486 @@ describe("muxed-audio proof: private scratch", () => {
     assertNoResidue(world, result);
   });
 
+});
+
+// ── Scratch that could not be removed (F1) ───────────────────────────────────
+
+/**
+ * VIDEOFETCH-PR134-PROOF-FAILURE-PATH-REMEDIATION-001, F1. A proof whose scratch
+ * could not be removed is a LOCAL failure whatever it decided, and no later
+ * proof makes a request or creates scratch while that residue remains. Removal
+ * is bounded; once it succeeds, proofs proceed exactly as before.
+ *
+ * Two fault sources, named in each title:
+ *   REAL LOCK  a locked, non-empty directory inside the scratch, which the
+ *              Product's own forced recursive `rm` cannot remove (skipped for
+ *              root, which directory permissions do not bind);
+ *   INJECTED   the `removeScratch` seam, failing on command, for exact attempt
+ *              counts, targets and timing.
+ */
+describe("muxed-audio proof: scratch that could not be removed (F1)", () => {
+  const SEG = "https://media.example/v/seg0.ts";
+  const ATTEMPTS = MUXED_AUDIO_PROOF_SCRATCH_REMOVAL_ATTEMPTS;
+  const PAUSE_MS = MUXED_AUDIO_PROOF_SCRATCH_REMOVAL_PAUSE_MS;
+
+  /** A fresh small segment for every request, so any number of proofs can run. */
+  function freshRoutes(): World["routes"] {
+    return { [SEG]: async () => serveBytes(100 * 1024) };
+  }
+
+  type RemovalCall = { readonly dir: string; readonly entries: number; readonly at: number };
+
+  /** The injected removal seam: fails while `failing`, else the real forced `rm`. Records every attempt. */
+  function removalSeam(world: World): { failing: boolean; readonly calls: RemovalCall[] } {
+    const seam = { failing: true, calls: [] as RemovalCall[] };
+    world.remove = async (dir) => {
+      seam.calls.push({ dir, entries: scratchEntries(world).length, at: performance.now() });
+      if (seam.failing) throw Object.assign(new Error("EBUSY: synthetic removal failure"), { code: "EBUSY" });
+      await rm(dir, { recursive: true, force: true });
+    };
+    return seam;
+  }
+
+  async function until(predicate: () => boolean, label: string): Promise<void> {
+    const started = Date.now();
+    while (!predicate()) {
+      if (Date.now() - started > 5_000) throw new Error(`timed out waiting for ${label}`);
+      await sleep(1);
+    }
+  }
+
+  /** A later proof that met residue: refused before any request or scratch of its own. */
+  function assertBlockedByResidue(result: MuxedAudioProofResult): void {
+    assertInconclusive(result, "scratch_cleanup_failure");
+    assert.equal(muxedAudioProofRefusalCode(result.outcome), "PROCESSING_FAILED");
+    assert.deepEqual(result.accounting, {
+      logicalRequests: 0,
+      receivedBytes: 0,
+      retainedBytes: 0,
+      scratchCreated: false,
+      scratchRemoved: true,
+    });
+  }
+
+  it("pins the removal bound: three attempts, 25 ms apart", () => {
+    assert.equal(ATTEMPTS, 3);
+    assert.equal(PAUSE_MS, 25);
+  });
+
   it(
-    "reports — never throws — a scratch directory it could not remove, and still releases the slot",
+    "REAL LOCK: a PROVEN decision whose scratch cannot be removed is a LOCAL failure; later proofs make no request and no scratch until the residue is gone",
     { skip: process.getuid?.() === 0 ? "directory permissions do not bind root" : false },
     async () => {
-      let locked: string | null = null;
+      const lock = { path: null as string | null };
       const world = newWorld({
-        routes: { [SEG]: serveBytes(100 * 1024) },
+        routes: freshRoutes(),
         probe: async (opts) => {
-          locked = join(opts.workDir, "locked");
-          mkdirSync(locked);
-          writeFileSync(join(locked, "pin"), "x");
-          chmodSync(locked, 0o000);
+          if (lock.path === null) {
+            lock.path = join(opts.workDir, "locked");
+            mkdirSync(lock.path);
+            writeFileSync(join(lock.path, "pin"), "x");
+            chmodSync(lock.path, 0o000);
+          }
           return muxedProbe(1080);
         },
       });
-      const result = only(await prove(world, [candidate(1080)]));
-      assert.equal(result.outcome.status, "proven", "the decision stands");
-      assert.equal(result.accounting.scratchCreated, true);
-      assert.equal(result.accounting.scratchRemoved, false, "the failed removal is reported");
-      assert.deepEqual(world.gate.stats(), { active: 0, waiting: 0 });
-      chmodSync(locked!, 0o700);
+      let residue: string[];
+      try {
+        // The probe decided PROVEN; the Product's own `rm` then failed.
+        const first = only(await prove(world, [candidate(1080)]));
+        assert.equal(world.probes.length, 1, "the probe ran and decided");
+        assertInconclusive(first, "scratch_cleanup_failure");
+        assert.equal(muxedAudioProofRefusalCode(first.outcome), "PROCESSING_FAILED");
+        assert.equal(first.accounting.scratchCreated, true);
+        assert.equal(first.accounting.scratchRemoved, false, "the failed removal is reported");
+        assert.equal(world.ledger.outstanding(), 1, "and recorded");
+        residue = scratchEntries(world);
+        assert.equal(residue.length, 1);
+        assert.ok(residue[0]!.startsWith(MUXED_AUDIO_PROOF_SCRATCH_PREFIX));
+        assert.deepEqual(world.gate.stats(), { active: 0, waiting: 0 }, "the slot is released");
+
+        // Repeated later proofs: each retries the removal, fails, and stops
+        // before any request, preflight, probe or scratch of its own.
+        for (let i = 0; i < 3; i += 1) assertBlockedByResidue(only(await prove(world, [candidate(1080)])));
+        assert.equal(world.preflightCalls.length, 1, "only the first proof reached the preflight");
+        assert.equal(world.requests.length, 1);
+        assert.equal(world.probes.length, 1);
+        assert.deepEqual(scratchEntries(world), residue, "the residue is the only proof scratch on disk");
+        assert.equal(world.ledger.outstanding(), 1);
+        assert.deepEqual(world.gate.stats(), { active: 0, waiting: 0 });
+      } finally {
+        if (lock.path !== null) chmodSync(lock.path, 0o700);
+      }
+
+      // Recovery: the next proof removes the residue, then proceeds as before.
+      const recovered = only(await prove(world, [candidate(1080)]));
+      assert.equal(recovered.outcome.status, "proven");
+      assert.equal(world.requests.length, 2, "proofs proceed again");
+      assertNoResidue(world, recovered);
     },
   );
+
+  it("INJECTED: a removal that keeps failing is attempted exactly three times, paused apart, then recorded; each later proof retries it exactly as often", async () => {
+    const world = newWorld({ routes: freshRoutes() });
+    const seam = removalSeam(world);
+
+    const first = only(await prove(world, [candidate(1080)]));
+    assertInconclusive(first, "scratch_cleanup_failure");
+    assert.equal(seam.calls.length, ATTEMPTS, "exactly the bounded number of attempts");
+    const own = seam.calls[0]!.dir;
+    assert.equal(dirname(own), world.root);
+    assert.ok(basename(own).startsWith(MUXED_AUDIO_PROOF_SCRATCH_PREFIX));
+    assert.ok(seam.calls.every((call) => call.dir === own), "every attempt targets the proof's own directory");
+    for (let i = 1; i < seam.calls.length; i += 1) {
+      const gap = seam.calls[i]!.at - seam.calls[i - 1]!.at;
+      assert.ok(gap >= PAUSE_MS - 5, `attempts are paused apart (${gap.toFixed(1)} ms)`);
+      assert.ok(gap < PAUSE_MS + 1_000, `and the pause is bounded (${gap.toFixed(1)} ms)`);
+    }
+    assert.equal(world.ledger.outstanding(), 1);
+
+    const before = seam.calls.length;
+    const startedAt = performance.now();
+    const later = only(await prove(world, [candidate(1080)]));
+    const tookMs = performance.now() - startedAt;
+    assertBlockedByResidue(later);
+    assert.equal(seam.calls.length - before, ATTEMPTS, "one bounded recovery: exactly three more attempts");
+    assert.ok(seam.calls.slice(before).every((call) => call.dir === own), "only the recorded directory");
+    assert.ok(tookMs < (ATTEMPTS - 1) * PAUSE_MS + 1_000, `a blocked proof costs one bounded removal (${tookMs.toFixed(1)} ms)`);
+    assert.ok(seam.calls.every((call) => call.entries <= 1), "never more than one proof's scratch on disk");
+    assert.equal(world.requests.length, 1);
+
+    seam.failing = false;
+    const recovered = only(await prove(world, [candidate(1080)]));
+    assert.equal(recovered.outcome.status, "proven", "bounded recovery succeeded");
+    assert.equal(world.requests.length, 2);
+    assertNoResidue(world, recovered);
+  });
+
+  it("INJECTED: a removal that fails and then succeeds within the bound keeps the decision and leaves nothing", async () => {
+    const world = newWorld({ routes: freshRoutes() });
+    const calls: string[] = [];
+    world.remove = async (dir) => {
+      calls.push(dir);
+      if (calls.length < ATTEMPTS) throw Object.assign(new Error("EBUSY: synthetic removal failure"), { code: "EBUSY" });
+      await rm(dir, { recursive: true, force: true });
+    };
+    const result = only(await prove(world, [candidate(1080)]));
+    assert.equal(result.outcome.status, "proven");
+    assert.equal(calls.length, ATTEMPTS, "it succeeded on the last permitted attempt");
+    assert.equal(new Set(calls).size, 1);
+    assertNoResidue(world, result);
+  });
+
+  it("INJECTED: analyses queued behind a failed removal finish promptly in FIFO order — none stranded, no request, never more than one proof's scratch", async () => {
+    let releaseProbe!: () => void;
+    const probeHeld = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const world = newWorld({
+      routes: freshRoutes(),
+      probe: async () => {
+        await probeHeld;
+        return muxedProbe(1080);
+      },
+    });
+    const seam = removalSeam(world);
+
+    const a = prove(world, [candidate(1080, 1)]);
+    await until(() => world.probes.length === 1, "proof A to reach its probe");
+    const order: string[] = [];
+    const waiters = (["B", "C", "D"] as const).map((name, i) =>
+      prove(world, [candidate(1080, 2 + i)]).then((results) => {
+        order.push(name);
+        return only(results);
+      }),
+    );
+    await until(() => world.gate.stats().waiting === 3, "three queued proofs");
+    assert.deepEqual(world.gate.stats(), { active: 1, waiting: 3 });
+    assert.equal(scratchEntries(world).length, 1, "A holds the only scratch");
+
+    const startedAt = performance.now();
+    releaseProbe();
+    const first = only(await a);
+    const queued = await Promise.all(waiters);
+    const tookMs = performance.now() - startedAt;
+
+    assertInconclusive(first, "scratch_cleanup_failure");
+    assert.equal(first.accounting.scratchRemoved, false);
+    for (const result of queued) assertBlockedByResidue(result);
+    assert.deepEqual(order, ["B", "C", "D"], "the slot still passes in FIFO order");
+    assert.ok(tookMs < 4 * (ATTEMPTS - 1) * PAUSE_MS + 2_000, `nobody is stranded (${tookMs.toFixed(1)} ms)`);
+    assert.equal(seam.calls.length, 4 * ATTEMPTS, "A's own removal, then one bounded recovery each");
+    assert.equal(new Set(seam.calls.map((call) => call.dir)).size, 1, "all of them A's directory");
+    assert.ok(seam.calls.every((call) => call.entries <= 1), "never more than one proof's scratch on disk");
+    assert.equal(world.requests.length, 1, "only A requested anything");
+    assert.deepEqual(world.gate.stats(), { active: 0, waiting: 0 });
+    assert.equal(world.ledger.outstanding(), 1);
+
+    seam.failing = false;
+    const recovered = only(await prove(world, [candidate(1080, 9)]));
+    assert.equal(recovered.outcome.status, "proven");
+    assertNoResidue(world, recovered);
+  });
+
+  it("INJECTED: removes only the directory its own proof created — never a look-alike beside it", async () => {
+    const world = newWorld({ routes: freshRoutes() });
+    const foreign = join(world.root, `${MUXED_AUDIO_PROOF_SCRATCH_PREFIX}foreign`);
+    mkdirSync(foreign);
+    writeFileSync(join(foreign, "keep"), "x");
+    const seam = removalSeam(world);
+
+    assertInconclusive(only(await prove(world, [candidate(1080)])), "scratch_cleanup_failure");
+    seam.failing = false;
+    const recovered = only(await prove(world, [candidate(1080)]));
+    assert.equal(recovered.outcome.status, "proven");
+
+    const targets = new Set(seam.calls.map((call) => call.dir));
+    assert.equal(targets.has(foreign), false, "the look-alike was never a removal target");
+    assert.equal(targets.size, 2, "the residue and the recovered proof's own scratch");
+    assert.deepEqual(scratchEntries(world), [basename(foreign)], "only the look-alike remains");
+    assert.equal(readFileSync(join(foreign, "keep"), "utf8"), "x");
+    rmSync(foreign, { recursive: true, force: true });
+    assertNoResidue(world, recovered);
+  });
+
+  it("INJECTED: a cancelled proof stays CANCELLED, but its residue is still recorded and still blocks the next proof", async () => {
+    const controller = new AbortController();
+    const world = newWorld({
+      routes: freshRoutes(),
+      probe: async (opts) => {
+        controller.abort();
+        assert.equal(opts.signal?.aborted, true, "the cancellation reached the probe");
+        throw new AppError("PROCESSING_FAILED", "Download was cancelled.");
+      },
+    });
+    const seam = removalSeam(world);
+
+    const cancelled = only(await prove(world, [candidate(1080)], { signal: controller.signal }));
+    assertInconclusive(cancelled, "cancelled");
+    assert.equal(cancelled.accounting.scratchRemoved, false);
+    assert.equal(world.ledger.outstanding(), 1);
+    assert.equal(scratchEntries(world).length, 1);
+
+    assertBlockedByResidue(only(await prove(world, [candidate(1080)])));
+    assert.equal(world.requests.length, 1);
+
+    seam.failing = false;
+    world.probe = muxedProbe(1080);
+    const recovered = only(await prove(world, [candidate(1080)]));
+    assert.equal(recovered.outcome.status, "proven");
+    assertNoResidue(world, recovered);
+  });
+
+  it("INJECTED: cancellation during a recovery attempt returns CANCELLED within the removal bound, with no request", async () => {
+    const world = newWorld({ routes: freshRoutes() });
+    const seam = removalSeam(world);
+    assertInconclusive(only(await prove(world, [candidate(1080)])), "scratch_cleanup_failure");
+
+    const controller = new AbortController();
+    const failing = world.remove!;
+    world.remove = async (dir) => {
+      controller.abort();
+      await failing(dir);
+    };
+    const startedAt = performance.now();
+    const result = only(await prove(world, [candidate(1080)], { signal: controller.signal }));
+    const tookMs = performance.now() - startedAt;
+    assertInconclusive(result, "cancelled");
+    assert.ok(tookMs < (ATTEMPTS - 1) * PAUSE_MS + 1_000, `prompt (${tookMs.toFixed(1)} ms)`);
+    assert.equal(world.requests.length, 1, "no request after the cancellation");
+    assert.equal(world.ledger.outstanding(), 1, "the residue stays recorded");
+    assert.deepEqual(world.gate.stats(), { active: 0, waiting: 0 });
+
+    seam.failing = false;
+    world.remove = null;
+    const recovered = only(await prove(world, [candidate(1080)]));
+    assert.equal(recovered.outcome.status, "proven", "the Product's own removal clears it");
+    assertNoResidue(world, recovered);
+  });
+});
+
+// ── A probe that reached no verdict (F2) ─────────────────────────────────────
+
+/**
+ * VIDEOFETCH-PR134-PROOF-FAILURE-PATH-REMEDIATION-001, F2. Only a probe that
+ * RAN and refused the bytes is evidence about the media. Every other probe
+ * failure is LOCAL (`probe_local_failure`), which refuses as PROCESSING_FAILED
+ * — never a refutation that would let a lower rung pass for Best.
+ *
+ * Fault sources, named in each title: INJECTED errors from the probe seam;
+ * SCRIPTED processes through the process runner's spawn hook; and a REAL spawn
+ * of an ffprobe path that does not exist.
+ */
+describe("muxed-audio proof: a probe that reached no verdict is LOCAL, never a refutation (F2)", () => {
+  const SEG = "https://media.example/v/seg0.ts";
+  const KINDS: readonly LocalProbeFaultKind[] = ["executable", "spawn", "filesystem", "terminated", "internal"];
+  const READS = [
+    { label: "the whole first resource", total: 200 * 1024, declare: true },
+    { label: "a truncated prefix", total: 4 * MIB, declare: false },
+  ] as const;
+
+  function failingProbe(error: unknown): () => Promise<LocalMediaPacketProbe> {
+    return async () => {
+      throw error;
+    };
+  }
+
+  async function proveWithProbeError(error: unknown, read: (typeof READS)[number]): Promise<MuxedAudioProofResult> {
+    const world = newWorld({ routes: { [SEG]: serveBytes(read.total, { declare: read.declare }) }, probe: failingProbe(error) });
+    const result = only(await prove(world, [candidate(1080)]));
+    assert.equal(world.probes.length, 1, "the probe was called");
+    assertNoResidue(world, result);
+    return result;
+  }
+
+  for (const read of READS) {
+    it(`INJECTED: every LocalProbeFault kind on ${read.label} is probe_local_failure (PROCESSING_FAILED)`, async () => {
+      for (const kind of KINDS) {
+        const result = await proveWithProbeError(new LocalProbeFault(kind), read);
+        assertInconclusive(result, "probe_local_failure");
+        assert.equal(muxedAudioProofRefusalCode(result.outcome), "PROCESSING_FAILED", kind);
+      }
+    });
+
+    it(`INJECTED: an error nobody anticipated on ${read.label} is LOCAL too`, async () => {
+      const unanticipated: readonly (readonly [string, unknown])[] = [
+        ["a raw spawn error", Object.assign(new Error("spawn ENOENT"), { code: "ENOENT", errno: -2, syscall: "spawn" })],
+        ["a TypeError", new TypeError("synthetic")],
+        ["a thrown non-Error", "synthetic"],
+        ["another AppError code", new AppError("NETWORK_ERROR")],
+        ["EXTRACTION_FAILED", new AppError("EXTRACTION_FAILED")],
+      ];
+      for (const [label, error] of unanticipated) {
+        const result = await proveWithProbeError(error, read);
+        assert.equal((result.outcome as { reason?: string }).reason, "probe_local_failure", label);
+        assert.equal(muxedAudioProofRefusalCode(result.outcome), "PROCESSING_FAILED", label);
+      }
+    });
+  }
+
+  it("INJECTED control: ffprobe's own refusal and an output ceiling still REFUTE the whole resource, and stay budget-inconclusive on a prefix", async () => {
+    const verdicts: readonly (readonly [string, Error])[] = [
+      ["a refused input", new AppError("PROCESSING_FAILED")],
+      ["a stdout ceiling", new ProcessOutputLimitError("stdout")],
+      ["a stderr ceiling", new ProcessOutputLimitError("stderr")],
+    ];
+    for (const [label, error] of verdicts) {
+      const whole = await proveWithProbeError(error, READS[0]);
+      assert.deepEqual(whole.outcome, { status: "refuted", reason: "probe_refused", evidence: null }, label);
+      assert.equal(muxedAudioProofRefusalCode(whole.outcome), null, label);
+      const prefix = await proveWithProbeError(error, READS[1]);
+      assertInconclusive(prefix, "probe_refused_on_truncated_prefix");
+      assert.equal(muxedAudioProofRefusalCode(prefix.outcome), null, label);
+    }
+  });
+
+  describe("through the REAL packet probe", () => {
+    const configuredFfmpegPath = config.ffmpegPath;
+    afterEach(() => {
+      config.ffmpegPath = configuredFfmpegPath;
+      setProcessRunnerTestHooks(null);
+    });
+
+    function realProbeWorld(): World {
+      return newWorld({
+        routes: { [SEG]: serveBytes(200 * 1024) },
+        probe: (opts) => probeLocalMediaWithPacketCounts(opts),
+      });
+    }
+
+    /** A scripted ffprobe: emits `error`, or prints `stdout` and closes with `code`. */
+    function scriptedSpawn(exit: { readonly code?: number | null; readonly stdout?: string; readonly error?: Error }): {
+      readonly spawn: SpawnImpl;
+      readonly commands: string[];
+    } {
+      const commands: string[] = [];
+      const spawn: SpawnImpl = (command) => {
+        commands.push(command);
+        const child = new EventEmitter() as EventEmitter & {
+          pid: number;
+          stdout: PassThrough;
+          stderr: PassThrough;
+          kill: () => boolean;
+        };
+        child.pid = 73_000 + commands.length;
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.kill = () => true;
+        queueMicrotask(() => {
+          if (exit.error !== undefined) {
+            child.emit("error", exit.error);
+            return;
+          }
+          if (exit.stdout !== undefined) child.stdout.write(exit.stdout);
+          child.emit("close", exit.code === undefined ? 0 : exit.code);
+        });
+        return child as unknown as ChildProcess;
+      };
+      return { spawn, commands };
+    }
+
+    it("REAL spawn: an ffprobe that does not exist is probe_local_failure — never probe_refused", async () => {
+      config.ffmpegPath = "/nonexistent/videofetch-test/ffmpeg";
+      const world = realProbeWorld();
+      const result = only(await prove(world, [candidate(1080)]));
+      assert.equal(world.probes.length, 1, "the real probe ran");
+      assertInconclusive(result, "probe_local_failure");
+      assert.equal(muxedAudioProofRefusalCode(result.outcome), "PROCESSING_FAILED");
+      assertNoResidue(world, result);
+    });
+
+    it("REAL resolution: an FFmpeg path that is not absolute is probe_local_failure, with no spawn", async () => {
+      const scripted = scriptedSpawn({ code: 0, stdout: "{}" });
+      setProcessRunnerTestHooks({ spawn: scripted.spawn, platform: "linux", processKill: () => true });
+      config.ffmpegPath = "ffmpeg";
+      const world = realProbeWorld();
+      const result = only(await prove(world, [candidate(1080)]));
+      assertInconclusive(result, "probe_local_failure");
+      assert.equal(scripted.commands.length, 0, "nothing was spawned");
+      assertNoResidue(world, result);
+    });
+
+    it("SCRIPTED process: a start failure and a foreign signal are probe_local_failure", async () => {
+      const exits = [
+        { error: Object.assign(new Error("spawn EACCES"), { code: "EACCES", syscall: "spawn" }) },
+        { code: null },
+      ] as const;
+      for (const exit of exits) {
+        const scripted = scriptedSpawn(exit);
+        setProcessRunnerTestHooks({ spawn: scripted.spawn, platform: "linux", processKill: () => true });
+        const world = realProbeWorld();
+        const result = only(await prove(world, [candidate(1080)]));
+        assert.equal(scripted.commands.length, 1, "the scripted ffprobe was started");
+        assertInconclusive(result, "probe_local_failure");
+        assertNoResidue(world, result);
+        setProcessRunnerTestHooks(null);
+      }
+    });
+
+    it("SCRIPTED control: ffprobe that RAN and refused the input (exit 1) still REFUTES", async () => {
+      const scripted = scriptedSpawn({ code: 1, stdout: "{}" });
+      setProcessRunnerTestHooks({ spawn: scripted.spawn, platform: "linux", processKill: () => true });
+      const world = realProbeWorld();
+      const result = only(await prove(world, [candidate(1080)]));
+      assert.equal(scripted.commands.length, 1);
+      assert.deepEqual(result.outcome, { status: "refuted", reason: "probe_refused", evidence: null });
+      assertNoResidue(world, result);
+    });
+
+    it("SCRIPTED control: ffprobe that printed a muxed stream pair still PROVES", async () => {
+      const streams = [
+        { codec_type: "video", nb_read_packets: "48", height: 1080 },
+        { codec_type: "audio", nb_read_packets: "94" },
+      ];
+      const document = JSON.stringify({ programs: [{ streams }], streams, format: { format_name: "mpegts" } });
+      const scripted = scriptedSpawn({ code: 0, stdout: document });
+      setProcessRunnerTestHooks({ spawn: scripted.spawn, platform: "linux", processKill: () => true });
+      const world = realProbeWorld();
+      const result = only(await prove(world, [candidate(1080)]));
+      assert.equal(result.outcome.status, "proven", inspect(result.outcome));
+      assertNoResidue(world, result);
+    });
+  });
 });
 
 // ── Budgets across candidates ────────────────────────────────────────────────
@@ -1452,7 +1958,10 @@ describe("muxed-audio proof: writes nothing and reveals nothing", () => {
     }
     assert.deepEqual(written, [], "the proof writes no log line");
     const result = only(results!);
-    assert.equal(result.outcome.status, "refuted");
+    // A raw error from the probe reached no verdict about the media: LOCAL,
+    // never a refutation (F2 of VIDEOFETCH-PR134-PROOF-FAILURE-PATH-REMEDIATION-001),
+    // and none of its text reaches the outcome.
+    assertInconclusive(result, "probe_local_failure");
     for (const rendered of [JSON.stringify(result.outcome), JSON.stringify(result.accounting), inspect(result.outcome, { depth: 5 })]) {
       assert.equal(rendered.includes("http"), false);
       assert.equal(rendered.includes(SECRET), false);

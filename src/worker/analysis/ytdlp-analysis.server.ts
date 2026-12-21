@@ -59,6 +59,7 @@ import {
   conflictingResolutionClaimsOutcome,
   muxedAudioProofRefusalCode,
   proveMuxedHlsAudio,
+  scratchCleanupFailureOutcome,
   type MuxedAudioProofCandidate,
   type MuxedAudioProofOutcome,
   type MuxedAudioProofResult,
@@ -3128,7 +3129,11 @@ type MuxedHlsProofReport = {
  *              proof's own decision, re-checked);
  *   ONE ANSWER an offered candidate with no result, or with more than one, is a
  *              composition fault: it is not admitted, and it refuses as a LOCAL
- *              failure, so a fault can never pass for a deterministic outcome.
+ *              failure, so a fault can never pass for a deterministic outcome;
+ *   CLEAN      a result whose accounting does not report its scratch removed is
+ *              a LOCAL failure whatever it claims (F1 of
+ *              VIDEOFETCH-PR134-PROOF-FAILURE-PATH-REMEDIATION-001). The prover
+ *              already reports it so; this keeps the rule at the boundary.
  *
  * A conflicting candidate is INELIGIBLE `conflicting_resolution_claims` — no
  * request was ever made for it. Every admitted candidate carries its rung's
@@ -3158,6 +3163,10 @@ function settleMuxedHlsProof(
     const answers = report.results.filter((result) => result.candidate === candidate);
     if (answers.length !== 1) {
       entry(candidate, null);
+      continue;
+    }
+    if (answers[0]!.accounting.scratchRemoved !== true) {
+      entry(candidate, scratchCleanupFailureOutcome());
       continue;
     }
     const outcome = answers[0]!.outcome;

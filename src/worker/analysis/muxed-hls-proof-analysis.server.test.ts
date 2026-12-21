@@ -1,20 +1,28 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { Buffer } from "node:buffer";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { AppError } from "../../lib/errors.ts";
+import { LocalProbeFault, type LocalMediaPacketProbe } from "../../services/processing/ffprobe.server.ts";
 import { setSafeHttpTestHooks, type SafeRequestOnce } from "../../lib/security/safe-http.server.ts";
 import { deriveExecutionPlan } from "../execution/format-plan.ts";
 import { analyzeForExecution } from "./media-analyzer.server.ts";
 import {
   candidateCapOutcome,
   conflictingResolutionClaimsOutcome,
+  createProofScratchLedger,
+  createProofSlotGate,
+  proveMuxedHlsAudio,
+  scratchCleanupFailureOutcome,
   type MuxedAudioProofCandidate,
+  type MuxedAudioProofDeps,
   type MuxedAudioProofOutcome,
   type MuxedAudioProofResult,
-  type proveMuxedHlsAudio,
+  type ProofScratchLedger,
 } from "../hls/hls-muxed-audio-proof.server.ts";
 import { hasClearHlsPublicPresetFacts, NO_CLEAR_HLS_PROOF_REFUSALS } from "../hls/hls-source-selection.ts";
 import {
@@ -631,5 +639,160 @@ describe("muxed-audio proof at execution analysis: the router carries the record
     assert.equal(withRecord.hlsProofRefusals, record);
     const without = await analyzeForExecution(PAGE, options(base));
     assert.equal(Object.hasOwn(without, "hlsProofRefusals"), false);
+  });
+});
+
+// ── Failure paths (VIDEOFETCH-PR134-PROOF-FAILURE-PATH-REMEDIATION-001) ─────
+
+/**
+ * F1 and F2 at the boundary that matters: a local failure on the tallest rung
+ * must REFUSE Best (G1), never let it fall silently to a lower rung, while a
+ * genuine media refutation keeps the documented downgrade.
+ *
+ * The first tests drive the analysis with the recording stub; the rest run the
+ * REAL prover inside the REAL analysis and planner, with only its network,
+ * probe and removal seams injected (no network, no ffprobe).
+ */
+describe("muxed-audio proof failure paths at execution planning (F1, F2)", () => {
+  const twoRungs = () => [progressiveRow(720), unknownAudioRow(1080)];
+  const roots: string[] = [];
+  afterEach(() => {
+    for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  });
+
+  function assertBestFallsToLowerRung(result: Awaited<ReturnType<typeof analyzeGenericMediaInternal>>, label: string): void {
+    const best = planOf(result, "preset:best");
+    assert.ok(best.strategy === "yt-dlp", label);
+    assert.equal(best.generic.requestedFormatId, "preset:best", label);
+    assert.notEqual(best.generic.operation, "clear-hls-remux", `${label}: Best is the lower progressive rung`);
+    refusedWith(result, "preset:1080", "FORMAT_UNAVAILABLE");
+  }
+
+  function assertBestRefusedLocally(result: Awaited<ReturnType<typeof analyzeGenericMediaInternal>>): void {
+    assert.deepEqual(videoIds(result.video.presets), ["preset:best", "preset:720"], "the analysis itself succeeds");
+    refusedWith(result, "preset:best", "PROCESSING_FAILED");
+    refusedWith(result, "preset:1080", "PROCESSING_FAILED");
+    const lower = planOf(result, "preset:720");
+    assert.ok(lower.strategy === "yt-dlp" && lower.generic.operation !== "clear-hls-remux", "a lower rung is unaffected");
+  }
+
+  it("STUB: both new LOCAL reasons refuse Best and the rung as PROCESSING_FAILED", async () => {
+    for (const outcome of [inconclusive("probe_local_failure", "local"), scratchCleanupFailureOutcome()]) {
+      const { prove } = stubProver(() => outcome);
+      assertBestRefusedLocally(await analyzeGenericMediaInternal(PAGE, deps(twoRungs(), prove)));
+    }
+  });
+
+  it("STUB: a PROVEN result whose scratch was not removed is never admitted, and refuses Best (CLEAN)", async () => {
+    const { prove, calls } = stubProver((candidate) => [
+      Object.freeze({ candidate, outcome: proven(candidate.height), accounting: Object.freeze({ ...NO_COST, scratchRemoved: false }) }),
+    ]);
+    const result = await analyzeGenericMediaInternal(PAGE, deps(twoRungs(), prove));
+    assert.equal(calls.length, 1);
+    assertBestRefusedLocally(result);
+    assert.equal(Object.hasOwn(result.hlsSelections, "preset:1080"), false, "nothing of the proven rendition is selectable");
+  });
+
+  type RealProof = {
+    readonly prove: typeof proveMuxedHlsAudio;
+    readonly requests: string[];
+    readonly ledger: ProofScratchLedger;
+    readonly root: string;
+  };
+
+  /** The REAL prover behind the analysis, with only its outward seams injected. */
+  function realProof(seams: {
+    readonly probe: () => Promise<LocalMediaPacketProbe>;
+    readonly removeScratch?: (dir: string) => Promise<void>;
+    readonly ledger?: ProofScratchLedger;
+    readonly root?: string;
+  }): RealProof {
+    const root = seams.root ?? mkdtempSync(join(tmpdir(), "vf-proof-analysis-"));
+    if (seams.root === undefined) roots.push(root);
+    const ledger = seams.ledger ?? createProofScratchLedger();
+    const requests: string[] = [];
+    const proofDeps: MuxedAudioProofDeps = {
+      preflight: async ({ playlistUrl }) =>
+        Object.freeze({
+          segmentType: "mpegts",
+          fragments: Object.freeze([Object.freeze({ url: playlistUrl.replace("index.m3u8", "seg0.ts") })]),
+          fragmentCount: 1,
+        }),
+      request: async (url) => {
+        requests.push(url);
+        return { url, status: 200, headers: { "content-length": "4096" }, body: Readable.from([Buffer.alloc(4096, 0x47)]) };
+      },
+      probe: seams.probe,
+      scratchRoot: async () => root,
+      gate: createProofSlotGate(1),
+      scratchLedger: ledger,
+      ...(seams.removeScratch === undefined ? {} : { removeScratch: seams.removeScratch }),
+    };
+    return { prove: (request) => proveMuxedHlsAudio({ ...request, deps: proofDeps }), requests, ledger, root };
+  }
+
+  const muxed1080 = async (): Promise<LocalMediaPacketProbe> => ({
+    family: "mpegts",
+    streams: [
+      { kind: "video", packets: 48, height: 1080 },
+      { kind: "audio", packets: 94, height: null },
+    ],
+  });
+
+  it("REAL prover, F2: a probe that never ran refuses Best — it does not silently permit the lower Best", async () => {
+    for (const kind of ["executable", "spawn", "filesystem", "terminated", "internal"] as const) {
+      const real = realProof({
+        probe: async () => {
+          throw new LocalProbeFault(kind);
+        },
+      });
+      const result = await analyzeGenericMediaInternal(PAGE, deps(twoRungs(), real.prove));
+      assert.equal(real.requests.length, 1, `${kind}: the first resource was read`);
+      assertBestRefusedLocally(result);
+      assert.deepEqual(readdirSync(real.root), [], `${kind}: no scratch left`);
+    }
+  });
+
+  it("REAL prover, F2 control: a probe that RAN and refused the media keeps the documented downgrade", async () => {
+    const real = realProof({
+      probe: async () => {
+        throw new AppError("PROCESSING_FAILED");
+      },
+    });
+    const result = await analyzeGenericMediaInternal(PAGE, deps(twoRungs(), real.prove));
+    assert.equal(real.requests.length, 1);
+    assertBestFallsToLowerRung(result, "refuted");
+  });
+
+  it("REAL prover, F1: a removal failure refuses Best, blocks the next analysis's proof with no request, and recovers once removal succeeds", async () => {
+    const removal = { failing: true, attempts: 0 };
+    const removeScratch = async (dir: string) => {
+      removal.attempts += 1;
+      if (removal.failing) throw Object.assign(new Error("EBUSY: synthetic removal failure"), { code: "EBUSY" });
+      rmSync(dir, { recursive: true, force: true });
+    };
+    const first = realProof({ probe: muxed1080, removeScratch });
+    const refused = await analyzeGenericMediaInternal(PAGE, deps(twoRungs(), first.prove));
+    assertBestRefusedLocally(refused);
+    assert.equal(first.requests.length, 1, "the proof ran and decided");
+    assert.equal(first.ledger.outstanding(), 1);
+    assert.equal(readdirSync(first.root).length, 1, "one proof's residue");
+
+    // The next analysis on the same Worker (same ledger and root): no request.
+    const second = realProof({ probe: muxed1080, removeScratch, ledger: first.ledger, root: first.root });
+    const blocked = await analyzeGenericMediaInternal(PAGE, deps(twoRungs(), second.prove));
+    assertBestRefusedLocally(blocked);
+    assert.equal(second.requests.length, 0, "no request while residue remains");
+    assert.equal(readdirSync(first.root).length, 1, "and no new scratch");
+
+    // Bounded recovery: removal succeeds, the residue is gone, the rung is admitted again.
+    removal.failing = false;
+    const third = realProof({ probe: muxed1080, removeScratch, ledger: first.ledger, root: first.root });
+    const recovered = await analyzeGenericMediaInternal(PAGE, deps(twoRungs(), third.prove));
+    assert.deepEqual(videoIds(recovered.video.presets), ["preset:best", "preset:1080", "preset:720"]);
+    const plan = planOf(recovered, "preset:best");
+    assert.ok(plan.strategy === "yt-dlp" && plan.generic.operation === "clear-hls-remux", "Best is the proven 1080 again");
+    assert.equal(first.ledger.outstanding(), 0);
+    assert.deepEqual(readdirSync(first.root), []);
   });
 });

@@ -3,7 +3,7 @@ import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { z } from "zod";
 import { config } from "@/lib/config";
 import { AppError } from "@/lib/errors";
-import { runProcess } from "@/services/processing/process-runner.server";
+import { runProcess, type RunResult } from "@/services/processing/process-runner.server";
 
 /**
  * SPLIT-02: the LOCAL media probing primitive.
@@ -803,12 +803,25 @@ export function buildOutputProbeArgs(opts: { family: LocalMediaFamily; inputPath
  * `buildPacketProbeArgs`). The same containment, regular-file, timeout,
  * cancellation and bounded-output rules as `probeLocalMedia`, because it is the
  * same single execution path.
+ *
+ * Unlike the other entry points it CLASSIFIES its local faults
+ * (VIDEOFETCH-PR134-PROOF-FAILURE-PATH-REMEDIATION-001, F2): a failure that
+ * produced no verdict about the media is thrown as a `LocalProbeFault`, so its
+ * one caller — the first-resource proof — can never read a missing executable,
+ * a failed start or an unusable scratch file as media that refused to probe.
+ * Its other failures are unchanged: the cancellation and timeout errors, and a
+ * plain `PROCESSING_FAILED` when ffprobe ran and refused the input, when its
+ * output overflowed a ceiling, or when the document it printed is refused.
  */
 export async function probeLocalMediaWithPacketCounts(
   opts: LocalProbeOptions,
 ): Promise<LocalMediaPacketProbe> {
   return parsePacketProbeDocument(
-    await runLocalProbe(opts, (inputPath) => buildPacketProbeArgs({ family: opts.family, inputPath })),
+    await runLocalProbe(
+      opts,
+      (inputPath) => buildPacketProbeArgs({ family: opts.family, inputPath }),
+      "classified",
+    ),
   );
 }
 
@@ -839,46 +852,118 @@ export type LocalProbeOptions = {
 };
 
 /**
+ * Why a local probe produced NO VERDICT about the media
+ * (VIDEOFETCH-PR134-PROOF-FAILURE-PATH-REMEDIATION-001, F2). A closed
+ * vocabulary:
+ *
+ *   executable  the ffprobe executable could not be resolved from the
+ *               configured FFmpeg path;
+ *   spawn       the process could not be started (the executable is missing
+ *               or not executable, a process or descriptor limit, unpiped
+ *               stdio);
+ *   filesystem  the input could not be confirmed as a regular file inside the
+ *               work directory;
+ *   terminated  the process ended on a signal this Worker did not send;
+ *   internal    the probe was asked for something invalid.
+ */
+export type LocalProbeFaultKind = "executable" | "spawn" | "filesystem" | "terminated" | "internal";
+
+/**
+ * A local probe fault: `PROCESSING_FAILED` with the fallback message, so any
+ * caller that only reads the code sees exactly the error it always saw. It
+ * carries the closed `kind` and nothing else — no path, no subprocess output,
+ * no operating-system message. Only `probeLocalMediaWithPacketCounts` throws
+ * it; every other entry point keeps throwing what it always threw.
+ */
+export class LocalProbeFault extends AppError {
+  readonly kind: LocalProbeFaultKind;
+
+  constructor(kind: LocalProbeFaultKind) {
+    super("PROCESSING_FAILED");
+    this.name = "LocalProbeFault";
+    this.kind = kind;
+  }
+}
+
+/**
  * The one ffprobe execution every probe entry point shares. Returns its stdout.
  *
  * `argsFor` receives the CONTAINED, real input path — never the caller's
  * spelling — and returns the entry point's own fixed argv.
+ *
+ * `faults` is `"plain"` for every entry point but the packet probe, and then
+ * each failure is thrown exactly as before this option existed — the same
+ * error objects, in the same cases. With `"classified"`, a failure that
+ * produced no verdict about the media is thrown as a `LocalProbeFault` instead
+ * (see `LocalProbeFaultKind`); cancellation, the timeout, an output ceiling and
+ * ffprobe's own refusal of the input are unchanged.
  */
 async function runLocalProbe(
   opts: LocalProbeOptions,
   argsFor: (inputPath: string) => string[],
+  faults: "plain" | "classified" = "plain",
 ): Promise<string> {
+  const classified = faults === "classified";
   // An already-cancelled caller gets no subprocess at all.
   if (opts.signal?.aborted) {
     throw new AppError("PROCESSING_FAILED", "Download was cancelled.");
   }
   if (!Number.isSafeInteger(opts.timeoutMs) || opts.timeoutMs <= 0) {
-    throw new AppError("PROCESSING_FAILED");
+    throw classified ? new LocalProbeFault("internal") : new AppError("PROCESSING_FAILED");
   }
   // Closed at compile time, re-checked at runtime: the family chooses the
   // demuxer, and an unmapped value must never become an `undefined` argv slot.
   if (!(LOCAL_MEDIA_FAMILIES as readonly string[]).includes(opts.family)) {
-    throw new AppError("PROCESSING_FAILED");
+    throw classified ? new LocalProbeFault("internal") : new AppError("PROCESSING_FAILED");
   }
 
-  const ffprobePath = resolveFfprobePath();
-  const inputPath = await assertContainedRegularFile(opts.workDir, opts.inputPath);
+  let ffprobePath: string;
+  try {
+    ffprobePath = resolveFfprobePath();
+  } catch (err) {
+    if (classified) throw new LocalProbeFault("executable");
+    throw err;
+  }
+  let inputPath: string;
+  try {
+    inputPath = await assertContainedRegularFile(opts.workDir, opts.inputPath);
+  } catch (err) {
+    if (classified) throw new LocalProbeFault("filesystem");
+    throw err;
+  }
 
-  const result = await runProcess({
-    command: ffprobePath,
-    args: argsFor(inputPath),
-    timeoutMs: opts.timeoutMs,
-    cwd: opts.workDir,
-    signal: opts.signal,
-    maxStdoutBytes: PROBE_MAX_STDOUT_BYTES,
-    maxStderrBytes: PROBE_MAX_STDERR_BYTES,
-  });
+  let result: RunResult;
+  try {
+    result = await runProcess({
+      command: ffprobePath,
+      args: argsFor(inputPath),
+      timeoutMs: opts.timeoutMs,
+      cwd: opts.workDir,
+      signal: opts.signal,
+      maxStdoutBytes: PROBE_MAX_STDOUT_BYTES,
+      maxStderrBytes: PROBE_MAX_STDERR_BYTES,
+    });
+  } catch (err) {
+    // The runner's own rejections are AppErrors and keep their meaning: the
+    // timeout, cancellation, and an output ceiling. Anything else is the
+    // process failing to start — the runner's `error` event, or an exception
+    // from the spawn itself — so the probe never ran.
+    if (classified && !(err instanceof AppError)) throw new LocalProbeFault("spawn");
+    throw err;
+  }
 
   // Verified in the pinned runtime: ffprobe exits 1 both for a blocked
   // protocol and for a file the explicit demuxer refuses, while still printing
   // an empty `{}` document on stdout. Gating on the exit code first means that
   // empty document is never even offered to the parser.
-  if (result.code !== 0) throw new AppError("PROCESSING_FAILED");
+  //
+  // A `null` code is an exit on a signal. The runner's own kills (timeout,
+  // cancellation, ceilings) reject above, so this signal came from elsewhere —
+  // the kernel or an operator — and the probe reached no verdict.
+  if (result.code !== 0) {
+    if (classified && result.code === null) throw new LocalProbeFault("terminated");
+    throw new AppError("PROCESSING_FAILED");
+  }
 
   return result.stdout;
 }

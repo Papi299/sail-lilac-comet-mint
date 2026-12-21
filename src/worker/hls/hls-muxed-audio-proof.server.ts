@@ -4,6 +4,7 @@ import { config } from "@/lib/config";
 import { AppError } from "@/lib/errors";
 import { disposeHttpBody, safeGet, type SafeHttpResponse } from "@/lib/security/safe-http.server";
 import {
+  LocalProbeFault,
   probeLocalMediaWithPacketCounts,
   type LocalMediaFamily,
   type LocalMediaPacketProbe,
@@ -82,6 +83,17 @@ import type { ClearHlsProofRefusalCode } from "./hls-source-selection.ts";
  * returned in an outcome, placed in an error or written to disk. Media bytes go
  * only to the candidate's private scratch file, which is removed before the
  * proof slot is released. This module writes no log line at all.
+ *
+ * ─── Failure paths (VIDEOFETCH-PR134-PROOF-FAILURE-PATH-REMEDIATION-001) ─────
+ *
+ * F1. A proof whose scratch could not be removed is a LOCAL failure
+ *     (`scratch_cleanup_failure`), whatever it decided, and no later proof
+ *     creates scratch until that residue is gone (`ProofScratchLedger`).
+ * F2. Only a probe that RAN and refused the bytes is evidence about the media.
+ *     A probe that never reached a verdict — no executable, no start, an
+ *     unusable scratch file, a foreign signal, an unexpected fault — is a LOCAL
+ *     failure (`probe_local_failure`), never a refutation.
+ * Both refuse Best through the local class, as every local failure does (A1).
  */
 
 // ── Policy ───────────────────────────────────────────────────────────────────
@@ -126,7 +138,9 @@ export const MUXED_AUDIO_PROOF_WORKER_CONCURRENCY = 1;
  * The most scratch ONE proof holds at once: the fMP4 initialization map plus
  * the first fragment, written to one file (MPEG-TS needs at most its 1 MiB
  * prefix). With one proof per Worker this is also the Worker-wide maximum of
- * proof scratch at any instant. It is not part of any job's workspace footprint
+ * proof scratch at any instant — including after a failed removal, because no
+ * proof creates scratch while an earlier proof's residue remains
+ * (`ProofScratchLedger`). It is not part of any job's workspace footprint
  * (`workspace-capacity.ts`); a test pins it within the Production workspace
  * verifier's operational headroom.
  */
@@ -229,6 +243,8 @@ export type MuxedAudioProofInconclusiveReason =
   | "probe_timeout"
   // local: the Worker's own scratch or an internal fault
   | "proof_local_failure"
+  | "probe_local_failure"
+  | "scratch_cleanup_failure"
   // cancelled: the analysis was cancelled
   | "cancelled";
 
@@ -243,7 +259,14 @@ export type MuxedAudioProofInconclusiveReason =
  *   transient      a network failure or a non-authorization HTTP status, which
  *                  another attempt may not repeat;
  *   deadline       a time bound expired;
- *   local          the Worker's own scratch or an internal fault;
+ *   local          the Worker's own scratch or an internal fault:
+ *                    proof_local_failure      scratch creation or writing, or
+ *                                             an unexpected fault;
+ *                    probe_local_failure      the local probe reached no
+ *                                             verdict (F2);
+ *                    scratch_cleanup_failure  proof scratch that could not be
+ *                                             removed, this proof's or an
+ *                                             earlier one's (F1);
  *   cancelled      the analysis itself was cancelled.
  */
 export type MuxedAudioProofInconclusiveClass =
@@ -278,6 +301,8 @@ export const MUXED_AUDIO_PROOF_INCONCLUSIVE_CLASS: Readonly<
   first_resource_timeout: "deadline",
   probe_timeout: "deadline",
   proof_local_failure: "local",
+  probe_local_failure: "local",
+  scratch_cleanup_failure: "local",
   cancelled: "cancelled",
 });
 
@@ -366,6 +391,15 @@ export function conflictingResolutionClaimsOutcome(): MuxedAudioProofOutcome {
 /** The INCONCLUSIVE outcome for a candidate beyond the per-analysis cap. */
 export function candidateCapOutcome(): MuxedAudioProofOutcome {
   return inconclusive("candidate_cap");
+}
+
+/**
+ * The LOCAL outcome of a proof whose scratch was not removed (F1). Used by the
+ * prover, and by the analysis for a result whose accounting reports scratch
+ * left behind, whatever that result claims.
+ */
+export function scratchCleanupFailureOutcome(): MuxedAudioProofOutcome {
+  return inconclusive("scratch_cleanup_failure");
 }
 
 /**
@@ -550,6 +584,91 @@ export function createProofSlotGate(capacity: number): ProofSlotGate {
 /** The ONE gate every proof in this Worker process shares. */
 const WORKER_PROOF_SLOT_GATE = createProofSlotGate(MUXED_AUDIO_PROOF_WORKER_CONCURRENCY);
 
+// ── Scratch a proof could not remove (F1) ────────────────────────────────────
+
+/**
+ * One scratch removal is at most this many attempts, this many milliseconds
+ * apart: it holds the slot at most 50 ms longer than the attempts themselves.
+ * A retry is for a passing condition (a busy entry, descriptor exhaustion); a
+ * removal that still fails leaves residue for the ledger below.
+ */
+export const MUXED_AUDIO_PROOF_SCRATCH_REMOVAL_ATTEMPTS = 3;
+export const MUXED_AUDIO_PROOF_SCRATCH_REMOVAL_PAUSE_MS = 25;
+
+/**
+ * The Worker-wide record of proof scratch this process created and then could
+ * not remove (VIDEOFETCH-PR134-PROOF-FAILURE-PATH-REMEDIATION-001, F1).
+ *
+ * `MUXED_AUDIO_PROOF_SCRATCH_MAX_BYTES` bounds the proof scratch on disk only
+ * while no proof starts beside an earlier proof's leftovers. A removal that
+ * fails leaves exactly such residue, so:
+ *
+ *   - the proof whose removal failed is a LOCAL failure
+ *     (`scratch_cleanup_failure`), whatever it decided: never eligible;
+ *   - its directory — the exact path its own `mkdtemp` returned, nothing
+ *     else — is recorded here;
+ *   - every later proof, once it holds the slot and BEFORE any request or
+ *     scratch of its own, retries the removal of what is recorded (bounded like
+ *     any removal). If residue remains it is a LOCAL failure too, with no
+ *     request and no scratch; once the removal succeeds the record is cleared
+ *     and proofs proceed as before.
+ *
+ * So a failed removal never makes anyone wait: the slot is released as always,
+ * queued analyses take it in order, each costs one bounded removal attempt,
+ * and nothing outside the recorded paths is ever removed. With one proof per
+ * Worker at most one directory is ever recorded. Residue that never clears is
+ * removed at the next Worker start by the deployment's workspace wipe
+ * (`vf-media-workspace-verify --wipe`); nothing here restarts anything.
+ */
+export type ProofScratchLedger = {
+  /** Records a proof scratch directory whose removal failed. */
+  readonly record: (dir: string) => void;
+  /** Retries the removal of every recorded directory; true when none remains. */
+  readonly recover: (remove: (dir: string) => Promise<boolean>) => Promise<boolean>;
+  /** Introspection for tests: how many directories are recorded. */
+  readonly outstanding: () => number;
+};
+
+export function createProofScratchLedger(): ProofScratchLedger {
+  const recorded = new Set<string>();
+  return Object.freeze({
+    record: (dir: string) => {
+      recorded.add(dir);
+    },
+    recover: async (remove: (dir: string) => Promise<boolean>) => {
+      for (const dir of [...recorded]) {
+        if (await remove(dir)) recorded.delete(dir);
+      }
+      return recorded.size === 0;
+    },
+    outstanding: () => recorded.size,
+  });
+}
+
+/** The ONE ledger every proof in this Worker process shares, beside its gate. */
+const WORKER_PROOF_SCRATCH_LEDGER = createProofScratchLedger();
+
+const defaultRemoveScratch = (dir: string): Promise<void> => rm(dir, { recursive: true, force: true });
+
+/**
+ * Removes one proof scratch directory: at most
+ * `MUXED_AUDIO_PROOF_SCRATCH_REMOVAL_ATTEMPTS` attempts, paused apart. True once
+ * it is gone (an already-missing directory counts). Never throws.
+ */
+async function removeProofScratch(dir: string, remove: (dir: string) => Promise<void>): Promise<boolean> {
+  for (let attempt = 1; attempt <= MUXED_AUDIO_PROOF_SCRATCH_REMOVAL_ATTEMPTS; attempt += 1) {
+    try {
+      await remove(dir);
+      return true;
+    } catch {
+      if (attempt < MUXED_AUDIO_PROOF_SCRATCH_REMOVAL_ATTEMPTS) {
+        await new Promise<void>((resolve) => setTimeout(resolve, MUXED_AUDIO_PROOF_SCRATCH_REMOVAL_PAUSE_MS));
+      }
+    }
+  }
+  return false;
+}
+
 // ── Dependencies ─────────────────────────────────────────────────────────────
 
 /** The first-resource request: the safe-HTTP GET, injectable for tests. */
@@ -571,6 +690,10 @@ export type MuxedAudioProofDeps = {
   readonly scratchRoot?: () => Promise<string>;
   readonly gate?: ProofSlotGate;
   readonly policy?: Partial<MuxedAudioProofPolicy>;
+  /** The residue record; Production shares one per Worker, beside the gate. */
+  readonly scratchLedger?: ProofScratchLedger;
+  /** One removal attempt of one scratch directory (Production: a forced recursive `rm`). */
+  readonly removeScratch?: (dir: string) => Promise<void>;
 };
 
 function effectivePolicy(override: Partial<MuxedAudioProofPolicy> | undefined): MuxedAudioProofPolicy {
@@ -821,7 +944,21 @@ type CandidateContext = {
   readonly probe: typeof probeLocalMediaWithPacketCounts;
   readonly scratchRoot: () => Promise<string>;
   readonly gate: ProofSlotGate;
+  readonly scratchLedger: ProofScratchLedger;
+  readonly removeScratch: (dir: string) => Promise<void>;
 };
+
+/**
+ * Is a failure of the local probe a statement about the MEDIA (F2)? Only when
+ * ffprobe ran and refused the bytes or what it printed about them: the plain
+ * `PROCESSING_FAILED` the probe throws for a non-zero exit, an output ceiling or
+ * a refused document. A `LocalProbeFault` reached no verdict, and anything else
+ * — another error class or code — is a fault nobody anticipated. Both are
+ * LOCAL. The timeout and cancellation are classified before this is asked.
+ */
+function isProbeMediaRefusal(err: unknown): boolean {
+  return err instanceof AppError && err.code === "PROCESSING_FAILED" && !(err instanceof LocalProbeFault);
+}
 
 async function proveCandidate(
   candidate: MuxedAudioProofCandidate,
@@ -843,6 +980,13 @@ async function proveCandidate(
     // Unreachable by construction (every step maps its own failures); kept so
     // that an unexpected fault is a LOCAL failure, never an escaping error.
     outcome = inconclusive("proof_local_failure");
+  }
+  // F1: scratch left behind makes the attempt a LOCAL failure, whatever it
+  // decided — a PROVEN decision included, so it can never establish
+  // eligibility. The directory is already recorded in the ledger. Only a
+  // cancellation keeps its outcome: the analysis reports it as cancelled.
+  if (!accounting.scratchRemoved && !(outcome.status === "inconclusive" && outcome.reason === "cancelled")) {
+    outcome = scratchCleanupFailureOutcome();
   }
   return Object.freeze({ candidate, outcome, accounting: Object.freeze({ ...accounting }) });
 }
@@ -903,6 +1047,14 @@ async function attemptCandidate(
     let scratchDir: string | null = null;
     let file: FileHandle | null = null;
     try {
+      // ── Earlier residue first (F1) ─────────────────────────────────────────
+      // No new scratch beside an earlier proof's leftovers: retry their
+      // removal, bounded; if any remains, this proof is a LOCAL failure before
+      // any request or scratch of its own.
+      const residueCleared = await ctx.scratchLedger.recover((dir) => removeProofScratch(dir, ctx.removeScratch));
+      if (stopped !== null) return stopOutcome();
+      if (!residueCleared) return scratchCleanupFailureOutcome();
+
       // ── HLS-2, for real ────────────────────────────────────────────────────
       accounting.logicalRequests += 1;
       let plan: ClearHlsAcquisitionPlan;
@@ -1002,6 +1154,8 @@ async function attemptCandidate(
       } catch (err) {
         if (stopped !== null) return stopOutcome();
         if (err instanceof AppError && err.code === "TIMEOUT") return inconclusive("probe_timeout");
+        // F2: a probe that reached no verdict says nothing about the media.
+        if (!isProbeMediaRefusal(err)) return inconclusive("probe_local_failure");
         return read.wholeResource
           ? refuted("probe_refused", null)
           : inconclusive(read.truncatedByBudget ? "analysis_byte_budget" : "probe_refused_on_truncated_prefix");
@@ -1020,14 +1174,14 @@ async function attemptCandidate(
       // Deterministic cleanup, BEFORE the slot is released, on every path.
       if (file !== null) await file.close().catch(() => {});
       if (scratchDir !== null) {
-        try {
-          await rm(scratchDir, { recursive: true, force: true });
+        if (await removeProofScratch(scratchDir, ctx.removeScratch)) {
           accounting.scratchRemoved = true;
-        } catch {
-          // Reported, never thrown. The deployment removes any residue at the
-          // next Worker start (`vf-media-workspace-verify --wipe` empties the
-          // workspace the temp root is bound to).
+        } else {
+          // F1: never thrown and never ignored. The directory is recorded, so
+          // no later proof creates scratch until it is gone, and
+          // `proveCandidate` makes this attempt a LOCAL failure.
           accounting.scratchRemoved = false;
+          ctx.scratchLedger.record(scratchDir);
         }
       }
       ctx.gate.release();
@@ -1083,6 +1237,8 @@ export async function proveMuxedHlsAudio(request: {
     probe: deps.probe ?? probeLocalMediaWithPacketCounts,
     scratchRoot: deps.scratchRoot ?? ensureTempRoot,
     gate: deps.gate ?? WORKER_PROOF_SLOT_GATE,
+    scratchLedger: deps.scratchLedger ?? WORKER_PROOF_SCRATCH_LEDGER,
+    removeScratch: deps.removeScratch ?? defaultRemoveScratch,
   };
 
   const noCost: MuxedAudioProofAccounting = Object.freeze({
