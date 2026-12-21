@@ -230,6 +230,38 @@ function refuse(reason: ClearHlsPreflightFailure): never {
   throw new ClearHlsPreflightError(reason);
 }
 
+/**
+ * VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001: the
+ * final response's status NUMBER behind a `playlist_http_status` refusal,
+ * carried BESIDE the error rather than on it — the side-channel discipline of
+ * the acquisition failure cause: no property is added, nothing is serialized
+ * with the error, its closed fields, message and identity are untouched, and
+ * the map holds no strong reference, so an error dropped anywhere takes its
+ * status with it. A status number is not sensitive.
+ *
+ * Read only by the analysis-time first-resource proof, to tell an
+ * authorization refusal (401/403/407) from other statuses. HLS-6's mapping
+ * still reads `reason` alone, so no execution outcome changes.
+ */
+const PLAYLIST_HTTP_STATUS = new WeakMap<ClearHlsPreflightError, number>();
+
+/** `playlist_http_status`, with `status` recorded beside it when it is a real status. */
+function refuseStatus(status: number): never {
+  const err = new ClearHlsPreflightError("playlist_http_status");
+  if (Number.isSafeInteger(status) && status >= 100 && status <= 599) PLAYLIST_HTTP_STATUS.set(err, status);
+  throw err;
+}
+
+/**
+ * The status recorded for a `playlist_http_status` refusal, or `null` — for
+ * any other value, any other reason, or a refusal this module did not raise.
+ * Never throws, and reads nothing from the error itself.
+ */
+export function clearHlsPreflightHttpStatus(err: unknown): number | null {
+  if (!(err instanceof ClearHlsPreflightError)) return null;
+  return PLAYLIST_HTTP_STATUS.get(err) ?? null;
+}
+
 // ── Static URL policy ────────────────────────────────────────────────────────
 
 /**
@@ -378,7 +410,7 @@ async function fetchPlaylistBody(
   signal.addEventListener("abort", dispose, { once: true });
   try {
     signal.throwIfAborted();
-    if (response.status !== 200) refuse("playlist_http_status");
+    if (response.status !== 200) refuseStatus(response.status);
     if (!isIdentityEncoding(response.headers["content-encoding"])) refuse("playlist_encoding");
     if (declaresOversizeBody(response.headers["content-length"])) refuse("playlist_too_large");
     if (response.body === null) refuse("network_error");

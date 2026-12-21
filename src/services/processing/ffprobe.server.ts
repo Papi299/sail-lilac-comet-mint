@@ -78,6 +78,77 @@ export type LocalMediaTimedProbe = LocalMediaProbe & {
 };
 
 /**
+ * VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001: one
+ * stream of a PACKET-COUNTED probe.
+ *
+ * `packets` is ffprobe's `nb_read_packets` under `-count_packets`: how many
+ * packets of this stream the demuxer actually READ from the bytes it was given.
+ * A stream table entry alone (a PMT or `moov` declaration) is not evidence that
+ * the stream carries media; a non-zero packet count is. `height` is the decoded
+ * stream height ffprobe reports for a video stream, or `null` when none was
+ * established; it is always `null` for audio.
+ */
+export type LocalMediaCountedStream = {
+  readonly kind: LocalMediaStreamKind;
+  readonly packets: number;
+  readonly height: number | null;
+};
+
+/**
+ * The closed result of a packet-counted probe: the family and, per stream, its
+ * kind, its read-packet count and (video only) its height. Like every other
+ * probe here, nothing else from ffprobe survives — no tags, codec names,
+ * titles, URLs or durations.
+ *
+ * A separate, opt-in projection with its own argv, used ONLY by the
+ * analysis-time muxed-audio proof of the Worker's clear-HLS family, on a
+ * bounded local scratch copy of a media playlist's first resource. Every other
+ * probe's argv, parse and failure modes are unchanged.
+ */
+export type LocalMediaPacketProbe = {
+  readonly family: LocalMediaFamily;
+  readonly streams: readonly LocalMediaCountedStream[];
+};
+
+/**
+ * VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001: the
+ * shape probe of a produced MP4 plus the two OUTPUT facts the newly admitted
+ * clear-HLS class must satisfy before delivery — its video height and its
+ * container duration.
+ *
+ * Another opt-in projection of the SAME single ffprobe execution the HLS-4
+ * output checks already run (`probeLocalMedia` with `outputFacts: true`): the
+ * processing primitive opts in ONLY when its request carries an output
+ * requirement, so a declared-audio clear-HLS job's argv, parse and failure
+ * modes are exactly what they were.
+ *
+ *   videoHeight  the one video stream's reported height, or `null` when the
+ *                stream table carries none (zero, absent or malformed);
+ *   durationUs   `format.duration` in integer microseconds, or `null` when the
+ *                key is absent or not a valid non-negative `%f` value.
+ */
+export type LocalMediaOutputProbe = LocalMediaProbe & {
+  readonly videoHeight: number | null;
+  readonly durationUs: number | null;
+};
+
+/**
+ * Whether one probe result carries the two output facts — exactly what
+ * `probeLocalMedia({ ..., outputFacts: true })` returns. Each fact must be an
+ * own DATA property holding `null` or a safe non-negative integer; read without
+ * invoking any accessor.
+ */
+export function hasLocalMediaOutputFacts(probe: LocalMediaProbe): probe is LocalMediaOutputProbe {
+  for (const field of ["videoHeight", "durationUs"] as const) {
+    const descriptor = Object.getOwnPropertyDescriptor(probe, field);
+    if (descriptor === undefined || !("value" in descriptor)) return false;
+    const value: unknown = descriptor.value;
+    if (value !== null && !(typeof value === "number" && Number.isSafeInteger(value) && value >= 0)) return false;
+  }
+  return true;
+}
+
+/**
  * The EXACT `-f` input format name used for each family, proven against the
  * accepted Worker image (ffmpeg/ffprobe 5.1.9-0+deb12u1, Debian Bookworm).
  *
@@ -203,6 +274,49 @@ export function parseProbeStartTimeUs(value: unknown): number | null {
   if (magnitude >= MAX_ABS_PROBE_START_TIME_US) return null;
   if (magnitude === 0n) return 0;
   return Number(match[1] === "-" ? -magnitude : magnitude);
+}
+
+/**
+ * Parse ffprobe's `format.duration` text into integer microseconds, or `null`.
+ *
+ * The same exact `%f` grammar and BigInt conversion as `parseProbeStartTimeUs`,
+ * except that a duration is never negative: a leading minus sign is refused.
+ * Absent, `N/A`, an exponent, padding, a wrong number of fractional digits and
+ * anything at or beyond 2^31 seconds are all `null` — "no usable duration".
+ */
+export function parseProbeDurationUs(value: unknown): number | null {
+  if (typeof value !== "string") return null;
+  const match = /^(0|[1-9][0-9]{0,9})\.([0-9]{6})$/.exec(value);
+  if (match === null) return null;
+  const magnitude = BigInt(match[1]) * 1_000_000n + BigInt(match[2]);
+  if (magnitude >= MAX_ABS_PROBE_START_TIME_US) return null;
+  return Number(magnitude);
+}
+
+/**
+ * The upper bound on a reported stream height this module will carry: the
+ * application's observed-height contract (`SOURCE_QUALITY_MAX_HEIGHT`, 16,384),
+ * restated as a literal so this processing module keeps importing nothing from
+ * the Worker; a test pins the two equal. A larger, zero, negative or fractional
+ * value is "no height".
+ */
+export const MAX_PROBE_STREAM_HEIGHT = 16_384;
+
+/** A reported stream height, or `null` when it is not a usable one. */
+function probeStreamHeight(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return null;
+  return value >= 1 && value <= MAX_PROBE_STREAM_HEIGHT ? value : null;
+}
+
+/**
+ * ffprobe prints `nb_read_packets` as a decimal STRING. Only a plain
+ * non-negative decimal of at most ten digits is accepted — no sign, no padding,
+ * no exponent — and anything else fails the whole probe.
+ */
+function parseReadPacketCount(value: unknown): number | null {
+  if (typeof value !== "string") return null;
+  if (!/^(0|[1-9][0-9]{0,9})$/.test(value)) return null;
+  return Number(value);
 }
 
 /**
@@ -451,6 +565,98 @@ function parseProbeDocumentWithFormat(raw: string): {
 }
 
 /**
+ * The packet-counted document: the shape fields plus `nb_read_packets` and
+ * `height` per stream. Not `.strict()`, for the reason given on
+ * `FfprobeDocumentSchema`; only these fields are ever read.
+ */
+const FfprobeCountedDocumentSchema = z.object({
+  format: z.object({ format_name: z.string() }),
+  streams: z
+    .array(
+      z.object({
+        codec_type: z.string(),
+        nb_read_packets: z.unknown().optional(),
+        height: z.unknown().optional(),
+      }),
+    )
+    .max(MAX_PROBE_STREAMS),
+});
+
+/**
+ * Parse one packet-counted ffprobe document into the closed result.
+ *
+ * Exported for direct testing, like `parseProbeDocument`: it sees
+ * attacker-shaped input. The family and stream-kind rules are exactly the
+ * shape parser's — an unapproved family, no streams, or any stream that is not
+ * plain video or audio fails the whole probe — and every stream must carry a
+ * valid read-packet count, because a stream whose packets were not counted is a
+ * stream nothing has been proven about.
+ */
+export function parsePacketProbeDocument(raw: string): LocalMediaPacketProbe {
+  let json: unknown;
+  try {
+    json = JSON.parse(raw);
+  } catch {
+    throw new AppError("PROCESSING_FAILED");
+  }
+  const parsed = FfprobeCountedDocumentSchema.safeParse(json);
+  if (!parsed.success) throw new AppError("PROCESSING_FAILED");
+
+  const family = normalizeProbeFormatFamily(parsed.data.format.format_name);
+  if (family === null) throw new AppError("PROCESSING_FAILED");
+
+  const entries = parsed.data.streams;
+  if (entries.length === 0) throw new AppError("PROCESSING_FAILED");
+
+  const streams: LocalMediaCountedStream[] = [];
+  for (const entry of entries) {
+    if (entry.codec_type !== "video" && entry.codec_type !== "audio") {
+      throw new AppError("PROCESSING_FAILED");
+    }
+    const packets = parseReadPacketCount(entry.nb_read_packets);
+    if (packets === null) throw new AppError("PROCESSING_FAILED");
+    streams.push(
+      Object.freeze({
+        kind: entry.codec_type,
+        packets,
+        height: entry.codec_type === "video" ? probeStreamHeight(entry.height) : null,
+      }),
+    );
+  }
+  return Object.freeze({ family, streams: Object.freeze(streams) });
+}
+
+/** The output-facts document: the shape fields plus `format.duration` and stream `height`. */
+const FfprobeOutputDocumentSchema = z.object({
+  format: z.object({ format_name: z.string(), duration: z.unknown().optional() }),
+  streams: z
+    .array(z.object({ codec_type: z.string(), height: z.unknown().optional() }))
+    .max(MAX_PROBE_STREAMS),
+});
+
+/**
+ * Parse one output-facts document. The shape half is exactly
+ * `parseProbeDocument`'s, so it fails in exactly the same cases; the two facts
+ * are then read, and each is `null` rather than a failure when it is missing or
+ * malformed — the caller decides what an unestablished fact means.
+ *
+ * `videoHeight` is read only when there is exactly ONE video stream. With any
+ * other count it is `null`; the shape check refuses such a file anyway.
+ */
+export function parseOutputProbeDocument(raw: string): LocalMediaOutputProbe {
+  const probe = parseProbeDocument(raw);
+  // `parseProbeDocument` already proved `raw` is JSON of an accepted shape.
+  const parsed = FfprobeOutputDocumentSchema.safeParse(JSON.parse(raw));
+  if (!parsed.success) throw new AppError("PROCESSING_FAILED");
+  const video = parsed.data.streams.filter((s) => s.codec_type === "video");
+  return Object.freeze({
+    ...probe,
+    videoHeight: video.length === 1 ? probeStreamHeight(video[0]!.height) : null,
+    durationUs: parseProbeDurationUs(parsed.data.format.duration),
+  });
+}
+
+/**
  * The exact ffprobe argv. Pure and exported so an argv-policy test can pin
  * every security-relevant flag independently of any subprocess.
  */
@@ -494,15 +700,106 @@ export function buildProbeArgs(opts: {
 }
 
 /**
+ * `probeLocalMedia`'s options: the shared local-probe options, plus
+ * (VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001)
+ * `outputFacts`, which opts THIS one execution into the output-facts
+ * projection (`buildOutputProbeArgs` / `parseOutputProbeDocument`). Absent or
+ * `false`, the probe is exactly the shape probe it always was — the same argv,
+ * the same parse, the same failure modes.
+ */
+export type LocalShapeProbeOptions = LocalProbeOptions & { readonly outputFacts?: boolean };
+
+/**
  * Probe ONE already-local file.
  *
  * The caller states which family it expects, because the expected family
  * chooses the explicit demuxer. The returned family is checked again by the
  * caller: the demuxer refuses cross-family input at the FFmpeg layer, and the
  * normalized `format_name` refuses it again at the application layer.
+ *
+ * With `outputFacts: true` the same single execution also reports the video
+ * height and container duration (`LocalMediaOutputProbe`); see
+ * `LocalShapeProbeOptions`.
  */
-export async function probeLocalMedia(opts: LocalProbeOptions): Promise<LocalMediaProbe> {
-  return parseProbeDocument(await runLocalProbe(opts, false));
+export function probeLocalMedia(
+  opts: LocalProbeOptions & { readonly outputFacts: true },
+): Promise<LocalMediaOutputProbe>;
+export function probeLocalMedia(opts: LocalShapeProbeOptions): Promise<LocalMediaProbe>;
+export async function probeLocalMedia(opts: LocalShapeProbeOptions): Promise<LocalMediaProbe> {
+  if (opts.outputFacts === true) {
+    return parseOutputProbeDocument(
+      await runLocalProbe(opts, (inputPath) => buildOutputProbeArgs({ family: opts.family, inputPath })),
+    );
+  }
+  return parseProbeDocument(
+    await runLocalProbe(opts, (inputPath) =>
+      buildProbeArgs({ family: opts.family, inputPath, startTime: false }),
+    ),
+  );
+}
+
+/**
+ * VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001: the
+ * packet-counted argv. The security-relevant prefix is token for token the
+ * shape probe's — `-v error`, `-protocol_whitelist file`, the explicit demuxer —
+ * with `-count_packets` added and the entries widened by exactly
+ * `nb_read_packets` and `height`. Pure and exported so it can be pinned.
+ *
+ * `-count_packets` makes ffprobe READ the input's packets rather than stop at
+ * the stream table, which is the whole point: it is the read count, not a
+ * declaration, that this probe reports.
+ */
+export function buildPacketProbeArgs(opts: { family: LocalMediaFamily; inputPath: string }): string[] {
+  return [
+    "-v",
+    "error",
+    "-protocol_whitelist",
+    "file",
+    "-f",
+    FFPROBE_INPUT_FORMAT[opts.family],
+    "-count_packets",
+    "-print_format",
+    "json",
+    "-show_entries",
+    "format=format_name:stream=codec_type,nb_read_packets,height",
+    "-i",
+    opts.inputPath,
+  ];
+}
+
+/**
+ * The output-facts argv: the shape probe's, with the entries widened by exactly
+ * `format.duration` and stream `height`. Pure and exported so it can be pinned.
+ */
+export function buildOutputProbeArgs(opts: { family: LocalMediaFamily; inputPath: string }): string[] {
+  return [
+    "-v",
+    "error",
+    "-protocol_whitelist",
+    "file",
+    "-f",
+    FFPROBE_INPUT_FORMAT[opts.family],
+    "-print_format",
+    "json",
+    "-show_entries",
+    "format=format_name,duration:stream=codec_type,height",
+    "-i",
+    opts.inputPath,
+  ];
+}
+
+/**
+ * Probe ONE already-local file with `-count_packets` (see
+ * `buildPacketProbeArgs`). The same containment, regular-file, timeout,
+ * cancellation and bounded-output rules as `probeLocalMedia`, because it is the
+ * same single execution path.
+ */
+export async function probeLocalMediaWithPacketCounts(
+  opts: LocalProbeOptions,
+): Promise<LocalMediaPacketProbe> {
+  return parsePacketProbeDocument(
+    await runLocalProbe(opts, (inputPath) => buildPacketProbeArgs({ family: opts.family, inputPath })),
+  );
 }
 
 /**
@@ -516,10 +813,14 @@ export async function probeLocalMedia(opts: LocalProbeOptions): Promise<LocalMed
 export async function probeLocalMediaWithStartTime(
   opts: LocalProbeOptions,
 ): Promise<LocalMediaTimedProbe> {
-  return parseTimedProbeDocument(await runLocalProbe(opts, true));
+  return parseTimedProbeDocument(
+    await runLocalProbe(opts, (inputPath) =>
+      buildProbeArgs({ family: opts.family, inputPath, startTime: true }),
+    ),
+  );
 }
 
-type LocalProbeOptions = {
+export type LocalProbeOptions = {
   inputPath: string;
   workDir: string;
   family: LocalMediaFamily;
@@ -527,8 +828,16 @@ type LocalProbeOptions = {
   signal?: AbortSignal;
 };
 
-/** The one ffprobe execution both probe entry points share. Returns its stdout. */
-async function runLocalProbe(opts: LocalProbeOptions, startTime: boolean): Promise<string> {
+/**
+ * The one ffprobe execution every probe entry point shares. Returns its stdout.
+ *
+ * `argsFor` receives the CONTAINED, real input path — never the caller's
+ * spelling — and returns the entry point's own fixed argv.
+ */
+async function runLocalProbe(
+  opts: LocalProbeOptions,
+  argsFor: (inputPath: string) => string[],
+): Promise<string> {
   // An already-cancelled caller gets no subprocess at all.
   if (opts.signal?.aborted) {
     throw new AppError("PROCESSING_FAILED", "Download was cancelled.");
@@ -547,7 +856,7 @@ async function runLocalProbe(opts: LocalProbeOptions, startTime: boolean): Promi
 
   const result = await runProcess({
     command: ffprobePath,
-    args: buildProbeArgs({ family: opts.family, inputPath, startTime }),
+    args: argsFor(inputPath),
     timeoutMs: opts.timeoutMs,
     cwd: opts.workDir,
     signal: opts.signal,

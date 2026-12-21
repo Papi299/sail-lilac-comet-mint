@@ -6,8 +6,10 @@ import {
   assertContainedRegularFile,
   assertWorkDirRealPath,
   hasExactStreamShape,
+  hasLocalMediaOutputFacts,
   probeLocalMedia,
   regularFileSize,
+  type LocalMediaProbe,
 } from "@/services/processing/ffprobe.server";
 import { runProcess } from "@/services/processing/process-runner.server";
 import type { WorkspaceFootprint } from "../execution/workspace-capacity.ts";
@@ -114,6 +116,12 @@ export type ClearHlsProcessedMp4 = {
  * `signal` is REQUIRED so no caller can start uncancellable processing.
  * `timeoutMs` is the ONE budget for the whole primitive. `maxOutputBytes` is
  * the Product delivered-media ceiling this call must respect.
+ *
+ * `outputRequirement` (VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-
+ * IMPLEMENTATION-001) is present only for a rendition the fresh execution
+ * analysis admitted by its first-resource proof; the produced output must then
+ * also satisfy it (`assertClearHlsOutputRequirement`). Absent, nothing about
+ * this primitive changes.
  */
 export type ClearHlsProcessingRequest<A = ClearHlsAcquiredTs> = {
   readonly source: A;
@@ -121,7 +129,106 @@ export type ClearHlsProcessingRequest<A = ClearHlsAcquiredTs> = {
   readonly timeoutMs: number;
   readonly maxOutputBytes: number;
   readonly signal: AbortSignal;
+  readonly outputRequirement?: ClearHlsProcessingOutputRequirement;
 };
+
+// ── The output requirement (proof-admitted renditions only) ─────────────────
+
+/**
+ * VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001: the
+ * output requirement of a proof-admitted rendition, as this primitive receives
+ * it — application-owned numbers only: the selected rung's floor, the next
+ * taller rung's floor (`null` for the tallest rung), and the EXISTING maximum
+ * duration. Structurally the selection vocabulary's `ClearHlsOutputRequirement`,
+ * restated because this primitive imports nothing from that vocabulary; a test
+ * pins the two mutually assignable, and pins both parsers to the same verdicts.
+ */
+export type ClearHlsProcessingOutputRequirement = {
+  readonly minHeight: number;
+  readonly maxHeightExclusive: number | null;
+  readonly maxDurationSeconds: number;
+};
+
+/** The three fields a requirement carries, and the only three. */
+const OUTPUT_REQUIREMENT_FIELDS = ["minHeight", "maxHeightExclusive", "maxDurationSeconds"] as const;
+
+/** The observed-height contract (16,384), restated as a literal; a test pins it. */
+export const HLS_OUTPUT_REQUIREMENT_MAX_HEIGHT = 16_384;
+
+function isRequirementHeight(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 1 &&
+    value <= HLS_OUTPUT_REQUIREMENT_MAX_HEIGHT
+  );
+}
+
+/**
+ * PARSE a supplied requirement into this module's own frozen copy, or `null` —
+ * the artifact parser's discipline: a frozen ordinary object whose COMPLETE
+ * own-property set is exactly the three fields, each an own DATA property read
+ * once (an accessor is refused without being invoked); `minHeight` a whole
+ * height, `maxHeightExclusive` `null` or a whole height above it, and
+ * `maxDurationSeconds` a finite positive number.
+ */
+function parseOutputRequirement(value: unknown): ClearHlsProcessingOutputRequirement | null {
+  if (typeof value !== "object" || value === null) return null;
+  if (!Object.isFrozen(value)) return null;
+  if (Object.getPrototypeOf(value) !== Object.prototype) return null;
+  if (Reflect.ownKeys(value).length !== OUTPUT_REQUIREMENT_FIELDS.length) return null;
+  const captured: Record<string, unknown> = {};
+  for (const field of OUTPUT_REQUIREMENT_FIELDS) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, field);
+    if (descriptor === undefined) return null;
+    if (!("value" in descriptor)) return null;
+    captured[field] = descriptor.value;
+  }
+  const { minHeight, maxHeightExclusive, maxDurationSeconds } = captured;
+  if (!isRequirementHeight(minHeight)) return null;
+  let ceiling: number | null = null;
+  if (maxHeightExclusive !== null) {
+    if (!isRequirementHeight(maxHeightExclusive) || maxHeightExclusive <= minHeight) return null;
+    ceiling = maxHeightExclusive;
+  }
+  if (typeof maxDurationSeconds !== "number" || !Number.isFinite(maxDurationSeconds) || maxDurationSeconds <= 0) {
+    return null;
+  }
+  return Object.freeze({ minHeight, maxHeightExclusive: ceiling, maxDurationSeconds });
+}
+
+/**
+ * The output requirement, checked against the MEASURED output — never against
+ * the analysis-time inspection, which saw a bounded part of the first media
+ * resource only, and possibly different media:
+ *
+ *   RESOLUTION  the one video stream's height must be established and lie on
+ *               the selected rung, `minHeight ≤ height < maxHeightExclusive` —
+ *               the same ladder boundaries the label was advertised from.
+ *               Anything else would be delivered under an incorrect resolution
+ *               label: PROCESSING_FAILED;
+ *   DURATION    the container duration must be established — missing evidence
+ *               is not a pass: PROCESSING_FAILED — and must not exceed the
+ *               EXISTING maximum by the analysis gate's own comparison
+ *               (strictly greater is too long): TOO_LONG.
+ *
+ * A probe without the two facts is refused. The stream composition is checked
+ * beside this, unchanged, by the approved one-video + one-audio shape. Pure and
+ * exported so the rules can be pinned.
+ */
+export function assertClearHlsOutputRequirement(
+  probe: LocalMediaProbe,
+  requirement: ClearHlsProcessingOutputRequirement,
+): void {
+  if (!hasLocalMediaOutputFacts(probe)) throw new AppError("PROCESSING_FAILED");
+  const height = probe.videoHeight;
+  if (height === null || height < requirement.minHeight) throw new AppError("PROCESSING_FAILED");
+  if (requirement.maxHeightExclusive !== null && height >= requirement.maxHeightExclusive) {
+    throw new AppError("PROCESSING_FAILED");
+  }
+  if (probe.durationUs === null) throw new AppError("PROCESSING_FAILED");
+  if (probe.durationUs > requirement.maxDurationSeconds * 1_000_000) throw new AppError("TOO_LONG");
+}
 
 // ── Fixed artifact names ─────────────────────────────────────────────────────
 
@@ -673,10 +780,13 @@ export async function processClearHlsFmp4ToMp4(
  *       `mov` for fMP4) and require the approved one-video + one-audio shape;
  *    6. stream-copy it to the partial output with one fixed FFmpeg command;
  *    7. validate the produced partial: contained, regular, non-empty, within
- *       the Product ceiling, and an ISO-BMFF file of the approved shape;
+ *       the Product ceiling, and an ISO-BMFF file of the approved shape — and,
+ *       for a proof-admitted rendition, its output requirement, read from the
+ *       SAME single probe execution;
  *    8. re-check the final name is free, then rename the partial onto it;
  *    9. REVALIDATE the finalized artifact from scratch — containment, type,
- *       size and container shape — and only then return a frozen result.
+ *       size, container shape and any output requirement — and only then
+ *       return a frozen result.
  *
  * On ANY failure the artifacts THIS call created are removed, so a failed call
  * never leaves a successful-looking `hls-output.mp4` behind. Entries that were
@@ -707,7 +817,7 @@ async function processAggregateToMp4(
 ): Promise<ClearHlsProcessedMp4> {
   // Destructuring is itself a snapshot: every request field is read exactly
   // once here and only the locals are used afterwards.
-  const { workDir, timeoutMs, maxOutputBytes, signal } = request;
+  const { workDir, timeoutMs, maxOutputBytes, signal, outputRequirement: suppliedRequirement } = request;
 
   // Nothing starts for a caller that has already gone: no probe, no FFmpeg and
   // no filesystem work at all.
@@ -718,6 +828,11 @@ async function processAggregateToMp4(
   if (!Number.isSafeInteger(maxOutputBytes) || maxOutputBytes <= 0) {
     throw new AppError("PROCESSING_FAILED");
   }
+  // A proof-admitted rendition's output requirement, parsed once, before any
+  // I/O. A requirement that is supplied but unparseable is refused — never
+  // processed as if it were absent.
+  const requirement = suppliedRequirement === undefined ? null : parseOutputRequirement(suppliedRequirement);
+  if (suppliedRequirement !== undefined && requirement === null) throw new AppError("PROCESSING_FAILED");
   // THE PARSING BOUNDARY. `request.source` is read exactly once, right here,
   // and every later mention of `source` is this module's own validated
   // snapshot. The supplied object is never consulted again.
@@ -889,10 +1004,12 @@ async function processAggregateToMp4(
       family: HLS_V1_MP4_STREAM_SHAPE.family,
       timeoutMs: stageBudgetMs(),
       signal: controller.signal,
+      outputFacts: requirement !== null,
     });
     if (!hasExactStreamShape(producedProbe, HLS_V1_MP4_STREAM_SHAPE)) {
       throw new AppError("PROCESSING_FAILED");
     }
+    if (requirement !== null) assertClearHlsOutputRequirement(producedProbe, requirement);
 
     // ── 8. Finalization ────────────────────────────────────────────────────
     //
@@ -932,10 +1049,12 @@ async function processAggregateToMp4(
       family: HLS_V1_MP4_STREAM_SHAPE.family,
       timeoutMs: stageBudgetMs(),
       signal: controller.signal,
+      outputFacts: requirement !== null,
     });
     if (!hasExactStreamShape(finalProbe, HLS_V1_MP4_STREAM_SHAPE)) {
       throw new AppError("PROCESSING_FAILED");
     }
+    if (requirement !== null) assertClearHlsOutputRequirement(finalProbe, requirement);
 
     // The LAST await of the primitive, and the last gate. Nothing asynchronous
     // may follow it: the frozen result is built synchronously, so no stop can

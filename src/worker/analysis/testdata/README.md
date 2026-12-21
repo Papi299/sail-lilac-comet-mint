@@ -264,3 +264,19 @@ substituted, in exactly those three places. Every other field of those
 scenarios, and every other scenario, is compared in full.
 
 **The golden record is historical and MUST NOT be regenerated.**
+
+## `muxed-hls-proof-compat.json` (VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001)
+
+Two scripted yt-dlp `-J` documents whose muxed clear-HLS rows leave audio
+UNKNOWN (no codec fields, as yt-dlp reports a variant without `CODECS`), each
+with `basePublic`: the public `analyzeGenericMedia()` result the UNMODIFIED
+analyzer of `f989dc1489597e6018cea02054abac4a317b0892` returned for it, with
+nothing but yt-dlp scripted. It was captured by the implementation record's
+`kit/capture/capture-base-public.mjs`, run from a worktree of that commit.
+
+`muxed-hls-proof-analysis.server.test.ts` asserts that every proof outcome
+other than PROVEN — refuted, ineligible, and each inconclusive class — leaves
+the public result byte-identical to `basePublic`: an unproven rendition stays
+withheld under its existing reason, and no new public field, value or reason
+appears. Like the golden record above, the captures are historical and MUST
+NOT be regenerated from a later commit.

@@ -9,8 +9,12 @@ import {
 import {
   CLEAR_HLS_V1_MAX_PLAYLIST_URL_BYTES,
   acceptClearHlsPlaylistUrl,
+  clearHlsHeightMeetsRequirement,
+  clearHlsProofRefusalFor,
   hasClearHlsPublicPresetFacts,
+  snapshotClearHlsOutputRequirement,
   type ClearHlsMediaPlaylistSelections,
+  type ClearHlsOutputRequirement,
 } from "../hls/hls-source-selection.ts";
 import type { ClearHlsSeparateAudioSelections } from "../hls/hls-separate-audio-selection.ts";
 import {
@@ -449,10 +453,20 @@ export const CLEAR_HLS_TARGET_CONTAINER = "mp4" as const;
 export type ClearHlsExecutionSource = {
   readonly playlistUrl: string;
   readonly height: number | null;
+  /**
+   * VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001:
+   * present only for a rendition the fresh analysis admitted by its
+   * first-resource proof; HLS-4 then re-establishes it from the produced
+   * output. Absent — the key itself — for every declared-audio rendition.
+   */
+  readonly outputRequirement?: ClearHlsOutputRequirement;
 };
 
 /** The two fields an HLS-5 selection carries, and the only two. */
 const CLEAR_HLS_SELECTION_FIELDS = ["playlistUrl", "height"] as const;
+
+/** The one OPTIONAL field a proof-admitted selection adds to those two. */
+const CLEAR_HLS_SELECTION_OUTPUT_REQUIREMENT_FIELD = "outputRequirement";
 
 /**
  * HLS-6 §7: PARSE one HLS-5 private selection into a validated snapshot, or
@@ -512,6 +526,17 @@ const CLEAR_HLS_SELECTION_FIELDS = ["playlistUrl", "height"] as const;
  *                (1 … SOURCE_QUALITY_MAX_HEIGHT) — the exact bound
  *                `observedDimension()` applies before a candidate can exist.
  *
+ * ─── The one optional field ─────────────────────────────────────────────────
+ *
+ * (VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001) A
+ * selection the fresh analysis admitted by its first-resource proof carries a
+ * THIRD own data property, `outputRequirement`, and nothing else is ever
+ * accepted in that position. It is parsed by the shared
+ * `snapshotClearHlsOutputRequirement()` — the same discipline, one level down —
+ * and its rung must contain the selection's own claimed height, which must
+ * therefore be known. A declared-audio selection has exactly the two fields, as
+ * it always had.
+ *
  * Every refusal is `null`, with no interpolation anywhere: the sensitive URL is
  * never echoed into a message, a log or a thrown error from here.
  */
@@ -520,8 +545,11 @@ export function snapshotClearHlsSelection(value: unknown): ClearHlsExecutionSour
   if (!Object.isFrozen(value)) return null;
   if (Object.getPrototypeOf(value) !== Object.prototype) return null;
 
-  // The COMPLETE own-property set: strings and symbols, enumerable or not.
-  if (Reflect.ownKeys(value).length !== CLEAR_HLS_SELECTION_FIELDS.length) return null;
+  // The COMPLETE own-property set: strings and symbols, enumerable or not —
+  // the two fields, or the two plus the one optional field and nothing else.
+  const ownKeys = Reflect.ownKeys(value);
+  const withRequirement = Object.hasOwn(value, CLEAR_HLS_SELECTION_OUTPUT_REQUIREMENT_FIELD);
+  if (ownKeys.length !== CLEAR_HLS_SELECTION_FIELDS.length + (withRequirement ? 1 : 0)) return null;
 
   const captured: Record<string, unknown> = {};
   for (const field of CLEAR_HLS_SELECTION_FIELDS) {
@@ -546,7 +574,14 @@ export function snapshotClearHlsSelection(value: unknown): ClearHlsExecutionSour
     if (height < 1 || height > SOURCE_QUALITY_MAX_HEIGHT) return null;
   }
 
-  return Object.freeze({ playlistUrl, height });
+  if (!withRequirement) return Object.freeze({ playlistUrl, height });
+
+  const descriptor = Object.getOwnPropertyDescriptor(value, CLEAR_HLS_SELECTION_OUTPUT_REQUIREMENT_FIELD);
+  if (descriptor === undefined || !("value" in descriptor)) return null;
+  const outputRequirement = snapshotClearHlsOutputRequirement(descriptor.value);
+  if (outputRequirement === null) return null;
+  if (height === null || !clearHlsHeightMeetsRequirement(height, outputRequirement)) return null;
+  return Object.freeze({ playlistUrl, height, outputRequirement });
 }
 
 /**
@@ -558,12 +593,29 @@ export function snapshotClearHlsSelection(value: unknown): ClearHlsExecutionSour
  * bytes, so this is a coarser outer bound on top of the exact one, never a
  * replacement for it.
  */
+const ClearHlsOutputRequirementSchema = z
+  .object({
+    minHeight: z.number().int().min(1).max(SOURCE_QUALITY_MAX_HEIGHT),
+    maxHeightExclusive: z.number().int().min(1).max(SOURCE_QUALITY_MAX_HEIGHT).nullable(),
+    maxDurationSeconds: z.number().positive().finite(),
+  })
+  .strict()
+  .refine((r) => r.maxHeightExclusive === null || r.maxHeightExclusive > r.minHeight);
+
 const ClearHlsExecutionSourceSchema = z
   .object({
     playlistUrl: z.string().min(1).max(CLEAR_HLS_V1_MAX_PLAYLIST_URL_BYTES),
     height: z.number().int().min(1).max(SOURCE_QUALITY_MAX_HEIGHT).nullable(),
+    // VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001:
+    // only a proof-admitted rendition's, and its rung contains `height`.
+    outputRequirement: ClearHlsOutputRequirementSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (source) =>
+      source.outputRequirement === undefined ||
+      (source.height !== null && clearHlsHeightMeetsRequirement(source.height, source.outputRequirement)),
+  );
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SEPARATE-AUDIO CLEAR-HLS PLANNING — HLS-SEPARATE-AUDIO-PAIRING-IMPLEMENTATION-001
@@ -1161,7 +1213,9 @@ export function deriveClearHlsExecutionPlan(
 
   // `safeParse` already returned a fresh object rather than the input, so this
   // freeze is about what the CALLER can do next, not about detaching from the
-  // analysis map.
+  // analysis map. A proof-admitted source's requirement is frozen with it.
+  const requirement = parsed.data.source.outputRequirement;
+  if (requirement !== undefined) Object.freeze(requirement);
   return Object.freeze({ ...parsed.data, source: Object.freeze(parsed.data.source) });
 }
 
@@ -1331,6 +1385,19 @@ function genericPresetOwner(
  * `hlsSelections` and `separateHlsSelections` are REQUIRED inputs, so every
  * caller states both HLS halves of the fresh analysis, if only as `{}`. The
  * direct strategy never reads them.
+ *
+ * ─── G1: TRANSIENT-AWARE PROOF REFUSAL, FIRST ───────────────────────────────
+ *
+ * (VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001,
+ * Product Owner adjudication A1.) For `yt-dlp`, the fresh analysis's
+ * `hlsProofRefusals` is evaluated BEFORE the owner is read, so its precedence
+ * is unambiguous: a requested preset whose rung's first-resource proof could
+ * not be re-established for a transient, deadline or local reason is refused
+ * with that reason's existing code, and `preset:best` is refused when such a
+ * rung is TALLER than the Best the fresh analysis would otherwise deliver —
+ * the otherwise-available lower Best never proceeds. Only after no refusal
+ * applies does ownership decide. The check can only refuse; it substitutes
+ * nothing. `undefined` means no proof ran.
  */
 export function deriveExecutionPlan(
   analysis: {
@@ -1339,6 +1406,7 @@ export function deriveExecutionPlan(
     readonly selections: GenericSourceSelections;
     readonly hlsSelections: ClearHlsMediaPlaylistSelections;
     readonly separateHlsSelections: ClearHlsSeparateAudioSelections;
+    readonly hlsProofRefusals?: unknown;
   },
   requestedFormatId: string,
 ): ExecutionPlan {
@@ -1356,6 +1424,9 @@ export function deriveExecutionPlan(
       direct: deriveDirectExecutionPlan(analysis.video, requestedFormatId),
     };
   }
+
+  const refusal = clearHlsProofRefusalFor(analysis.hlsProofRefusals, requestedFormatId);
+  if (refusal !== null) throw new AppError(refusal);
 
   const owner = genericPresetOwner(analysis, requestedFormatId);
   if (owner === "clear-hls") {

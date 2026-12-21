@@ -15,6 +15,8 @@ import type { GenericSourceSelections } from "../execution/generic-source.ts";
 import type { ClearHlsMediaPlaylistSelections } from "../hls/hls-source-selection.ts";
 /** TYPE-ONLY, for the same reason: the separate-audio map is named, never read. */
 import type { ClearHlsSeparateAudioSelections } from "../hls/hls-separate-audio-selection.ts";
+/** TYPE-ONLY, for the same reason: the proof refusal record is carried, never read. */
+import type { ClearHlsProofRefusals } from "../hls/hls-source-selection.ts";
 import { analyzeDirectMedia } from "../execution/direct-media.server.ts";
 import {
   analyzeGenericMedia,
@@ -296,6 +298,12 @@ export async function analyzeMedia(
  * preset exactly once. Which one holds a requested id is the family decision
  * analysis already made; `deriveExecutionPlan()` reads it and makes none of its
  * own.
+ *
+ * `hlsProofRefusals` (VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-
+ * IMPLEMENTATION-001) is the generic analysis's transient-aware refusal record,
+ * carried verbatim and only when the generic analyzer produced one. It belongs
+ * to THIS fresh analysis exactly as the maps do; `deriveExecutionPlan()`
+ * evaluates it before ownership.
  */
 export type ExecutionAnalysis = {
   readonly strategy: WorkerExtractorStrategy;
@@ -303,6 +311,7 @@ export type ExecutionAnalysis = {
   readonly selections: GenericSourceSelections;
   readonly hlsSelections: ClearHlsMediaPlaylistSelections;
   readonly separateHlsSelections: ClearHlsSeparateAudioSelections;
+  readonly hlsProofRefusals?: ClearHlsProofRefusals;
 };
 
 /** The internal generic analyzer, injectable exactly like the public one. */
@@ -318,6 +327,7 @@ export type GenericExecutionAnalyzeFn = (
   readonly selections: GenericSourceSelections;
   readonly hlsSelections: ClearHlsMediaPlaylistSelections;
   readonly separateHlsSelections: ClearHlsSeparateAudioSelections;
+  readonly hlsProofRefusals?: ClearHlsProofRefusals;
 }>;
 
 export type ExecutionAnalyzerOptions = Omit<MediaAnalyzerOptions, "analyzeGeneric"> & {
@@ -372,6 +382,7 @@ export async function analyzeForExecution(
     selections: routed.generic.selections,
     hlsSelections: routed.generic.hlsSelections,
     separateHlsSelections: routed.generic.separateHlsSelections,
+    ...(routed.generic.hlsProofRefusals === undefined ? {} : { hlsProofRefusals: routed.generic.hlsProofRefusals }),
   };
 }
 

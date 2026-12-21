@@ -248,7 +248,128 @@ export function acceptClearHlsPlaylistUrl(raw: unknown): string | null {
 export type ClearHlsMediaPlaylistSelection = {
   readonly playlistUrl: string;
   readonly height: number | null;
+  /**
+   * VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001:
+   * present ONLY on a selection admitted by the analysis-time first-resource
+   * proof (unknown-audio metadata), and absent — the key itself, not merely
+   * the value — on every selection whose audio the metadata declared. See
+   * `ClearHlsOutputRequirement`.
+   */
+  readonly outputRequirement?: ClearHlsOutputRequirement;
 };
+
+/**
+ * VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001: what
+ * the ACQUIRED and VALIDATED output of a proof-admitted rendition must satisfy
+ * before it may be delivered.
+ *
+ * The analysis-time proof inspects a bounded part of the FIRST media resource
+ * only; it is evidence, not verification of the whole rendition, and the media
+ * may change between that inspection and acquisition. So for this class HLS-4
+ * re-establishes, from the produced MP4 itself:
+ *
+ *   minHeight / maxHeightExclusive
+ *                 the selected rung's bounds on the application ladder — the
+ *                 SAME `RESOLUTION_STEPS` boundaries the analyzer advertises
+ *                 from (the rung's floor, and the next taller rung's floor or
+ *                 `null` for the tallest rung). An output outside them would be
+ *                 delivered under an incorrect resolution label, so it is
+ *                 refused;
+ *   maxDurationSeconds
+ *                 the analysis's EXISTING maximum-duration limit, unchanged. It
+ *                 is not a new limit: it is the same value the analysis gate
+ *                 enforces whenever yt-dlp reports a duration, re-applied to the
+ *                 measured output so a missing or contradictory upstream
+ *                 duration cannot carry this class past it.
+ *
+ * Application-owned numbers only; nothing here is upstream text.
+ */
+export type ClearHlsOutputRequirement = {
+  readonly minHeight: number;
+  readonly maxHeightExclusive: number | null;
+  readonly maxDurationSeconds: number;
+};
+
+/** The three fields an output requirement carries, and the only three. */
+const CLEAR_HLS_OUTPUT_REQUIREMENT_FIELDS = ["minHeight", "maxHeightExclusive", "maxDurationSeconds"] as const;
+
+/**
+ * The largest height a requirement may name: the observed-height contract
+ * (`SOURCE_QUALITY_MAX_HEIGHT`, 16,384), restated as a literal because this
+ * vocabulary imports nothing beyond its byte helper and the static URL policy.
+ * A test pins the two equal.
+ */
+export const CLEAR_HLS_OUTPUT_REQUIREMENT_MAX_HEIGHT = 16_384;
+
+function isObservedHeight(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 1 &&
+    value <= CLEAR_HLS_OUTPUT_REQUIREMENT_MAX_HEIGHT
+  );
+}
+
+/**
+ * PARSE one output requirement into a captured, frozen copy, or refuse it with
+ * `null` — the representation discipline the execution planner applies to the
+ * selection that carries it: a frozen ordinary object whose COMPLETE own
+ * property set (`Reflect.ownKeys`) is exactly the three fields, each an own
+ * DATA property read once — an accessor is refused without being invoked — and
+ * values that are:
+ *
+ *   minHeight            a whole number, 1 … CLEAR_HLS_OUTPUT_REQUIREMENT_MAX_HEIGHT;
+ *   maxHeightExclusive   `null` (the tallest rung) or a whole number above
+ *                        `minHeight`, at most that same bound;
+ *   maxDurationSeconds   a finite positive number.
+ *
+ * Shared by the analyzer's assertion on its own output and by the execution
+ * planner, so the two can never accept different requirements.
+ */
+export function snapshotClearHlsOutputRequirement(value: unknown): ClearHlsOutputRequirement | null {
+  if (typeof value !== "object" || value === null) return null;
+  if (!Object.isFrozen(value)) return null;
+  if (Object.getPrototypeOf(value) !== Object.prototype) return null;
+  if (Reflect.ownKeys(value).length !== CLEAR_HLS_OUTPUT_REQUIREMENT_FIELDS.length) return null;
+
+  const captured: Record<string, unknown> = {};
+  for (const field of CLEAR_HLS_OUTPUT_REQUIREMENT_FIELDS) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, field);
+    if (descriptor === undefined || !("value" in descriptor)) return null;
+    captured[field] = descriptor.value;
+  }
+
+  const { minHeight, maxHeightExclusive, maxDurationSeconds } = captured;
+  if (!isObservedHeight(minHeight)) return null;
+  let ceiling: number | null = null;
+  if (maxHeightExclusive !== null) {
+    if (!isObservedHeight(maxHeightExclusive) || maxHeightExclusive <= minHeight) return null;
+    ceiling = maxHeightExclusive;
+  }
+  if (typeof maxDurationSeconds !== "number" || !Number.isFinite(maxDurationSeconds) || maxDurationSeconds <= 0) {
+    return null;
+  }
+  return Object.freeze({ minHeight, maxHeightExclusive: ceiling, maxDurationSeconds });
+}
+
+/** Whether `height` lies on the requirement's rung: `minHeight ≤ height < maxHeightExclusive`. */
+export function clearHlsHeightMeetsRequirement(height: number, requirement: ClearHlsOutputRequirement): boolean {
+  if (height < requirement.minHeight) return false;
+  return requirement.maxHeightExclusive === null || height < requirement.maxHeightExclusive;
+}
+
+/** Two optional requirements are the same requirement: both absent, or equal in every field. */
+export function sameClearHlsOutputRequirement(
+  a: ClearHlsOutputRequirement | undefined,
+  b: ClearHlsOutputRequirement | undefined,
+): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return (
+    a.minHeight === b.minHeight &&
+    a.maxHeightExclusive === b.maxHeightExclusive &&
+    a.maxDurationSeconds === b.maxDurationSeconds
+  );
+}
 
 /** Application-owned VIDEO preset id → the private HLS location behind it. */
 export type ClearHlsMediaPlaylistSelections = Readonly<
@@ -282,6 +403,12 @@ export type ClearHlsShadowCandidate = {
   readonly playlistUrl: string;
   readonly height: number | null;
   readonly index: number;
+  /**
+   * Present only for a proof-admitted candidate (see
+   * `ClearHlsMediaPlaylistSelection.outputRequirement`), and carried unchanged
+   * through placement and projection.
+   */
+  readonly outputRequirement?: ClearHlsOutputRequirement;
 };
 
 /**
@@ -298,7 +425,15 @@ export type ClearHlsShadowRung = {
 };
 
 function toSelection(c: ClearHlsShadowCandidate): ClearHlsMediaPlaylistSelection {
-  return Object.freeze({ playlistUrl: c.playlistUrl, height: c.height });
+  // A declared-audio selection keeps EXACTLY its two fields, so its shape is
+  // what it always was; only a proof-admitted one gains the third.
+  return c.outputRequirement === undefined
+    ? Object.freeze({ playlistUrl: c.playlistUrl, height: c.height })
+    : Object.freeze({
+        playlistUrl: c.playlistUrl,
+        height: c.height,
+        outputRequirement: Object.freeze({ ...c.outputRequirement }),
+      });
 }
 
 /**
@@ -384,7 +519,14 @@ export function placeClearHlsShadowCandidates(
   if (candidates.length === 0) return Object.freeze(out);
 
   const place = (c: ClearHlsShadowCandidate): ClearHlsShadowCandidate =>
-    Object.freeze({ playlistUrl: c.playlistUrl, height: c.height, index: c.index });
+    c.outputRequirement === undefined
+      ? Object.freeze({ playlistUrl: c.playlistUrl, height: c.height, index: c.index })
+      : Object.freeze({
+          playlistUrl: c.playlistUrl,
+          height: c.height,
+          index: c.index,
+          outputRequirement: Object.freeze({ ...c.outputRequirement }),
+        });
 
   const atOrAbove = (floor: number) =>
     candidates.filter((c) => c.height !== null && c.height >= floor);
@@ -507,4 +649,167 @@ export function hasClearHlsPublicPresetFacts(preset: {
     preset.audioCodec === CLEAR_HLS_PUBLIC_PRESET_FACTS.audioCodec &&
     preset.fps === CLEAR_HLS_PUBLIC_PRESET_FACTS.fps
   );
+}
+
+// ── Transient-aware execution refusals (proof-admitted renditions) ──────────
+
+/*
+ * VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001:
+ * the TRANSIENT-AWARE EXECUTION REFUSALS of the muxed-audio first-resource
+ * proof (Product Owner adjudication A1, "G1").
+ *
+ * ─── Why this exists ────────────────────────────────────────────────────────
+ *
+ * A clear-HLS rendition whose upstream metadata leaves audio UNKNOWN is
+ * eligible only when the analysis that advertises it — and, independently, the
+ * fresh execution analysis of the job — proves it by bounded inspection. When
+ * the execution analysis cannot re-establish such a rendition for a reason that
+ * may not hold on another attempt (a network failure, an expired deadline, a
+ * local failure), two silent outcomes would be wrong:
+ *
+ *   - an explicit `preset:R` request would be refused as FORMAT_UNAVAILABLE,
+ *     which tells the user the format does not exist when it merely could not
+ *     be verified this time; and
+ *   - a `preset:best` request would quietly resolve to a LOWER rung than the
+ *     source may offer, delivering a smaller video under the "best" label.
+ *
+ * So the execution analysis records, per rung, the transient refusal a failed
+ * proof implies, and the planner evaluates it BEFORE it lets any family fulfil
+ * the request:
+ *
+ *   preset:R     refused with the rung's own transient code when the rung's
+ *                proof was transient-inconclusive (the rung is then absent);
+ *   preset:best  refused when ANY rung taller than the fresh Best had a
+ *                transient-inconclusive proof — the code of the TALLEST such
+ *                rung, so the precedence is a fixed rule rather than an order
+ *                of evaluation.
+ *
+ * Every other proof outcome — proven, refuted media evidence, structural
+ * ineligibility, deterministic budget exhaustion, an authorization refusal —
+ * records nothing here: the fresh analysis's own ladder then decides, exactly
+ * as for every other family. Explicit presets remain refuse-only; nothing here
+ * can ever substitute a rendition.
+ *
+ * ─── Why it lives in this vocabulary ───────────────────────────────────────
+ *
+ * Pure vocabulary: the closed refusal codes, the private refusal record one
+ * analysis returns, the rule that derives it, and the lookup the planner uses.
+ * No I/O, no clock — the record travels the SAME private analysis → planner
+ * channel the selections do, so it lives with them, and the analyzer, the
+ * router (by type) and the planner reach it through the edge they already
+ * have. Nothing here can reach the network.
+ *
+ * The record is PRIVATE execution-analysis state. It never crosses Worker
+ * HTTP, never enters `WorkerVideoMetadata`, is never persisted and is never
+ * reused across attempts.
+ */
+
+/**
+ * The closed set of codes a proof refusal may carry, each an EXISTING public
+ * Worker error code:
+ *
+ *   TIMEOUT            a deadline expired (the candidate's, the proof phase's,
+ *                      the analysis's, a slot wait, a request or a probe);
+ *   NETWORK_ERROR      a network failure or a non-authorization HTTP refusal;
+ *   PROCESSING_FAILED  a local failure (proof scratch, an internal fault).
+ */
+export type ClearHlsProofRefusalCode = "TIMEOUT" | "NETWORK_ERROR" | "PROCESSING_FAILED";
+
+export const CLEAR_HLS_PROOF_REFUSAL_CODES: readonly ClearHlsProofRefusalCode[] = Object.freeze([
+  "TIMEOUT",
+  "NETWORK_ERROR",
+  "PROCESSING_FAILED",
+]);
+
+/**
+ * The refusals one analysis derived.
+ *
+ *   best     the refusal a `preset:best` request receives, or `null`;
+ *   presets  application video preset id → the refusal that explicit request
+ *            receives. Only rungs whose proof was transient-inconclusive appear.
+ */
+export type ClearHlsProofRefusals = {
+  readonly best: ClearHlsProofRefusalCode | null;
+  readonly presets: Readonly<Record<string, ClearHlsProofRefusalCode>>;
+};
+
+/** The record of an analysis in which no proof was transient-inconclusive. */
+export const NO_CLEAR_HLS_PROOF_REFUSALS: ClearHlsProofRefusals = Object.freeze({
+  best: null,
+  presets: Object.freeze({}),
+});
+
+/** One proof candidate's contribution: its rung, and the refusal its outcome implies. */
+export type ClearHlsProofRefusalEntry = {
+  readonly presetId: string;
+  readonly rungMinHeight: number;
+  readonly refusal: ClearHlsProofRefusalCode | null;
+};
+
+/**
+ * Derive one analysis's refusals from its proof entries and its FINAL Best.
+ *
+ * `bestRungMinHeight` is the floor of the rung the fresh analysis's
+ * `preset:best` resolved to, or `null` when that Best has no named rung (an
+ * unknown-height fallback) or no Best exists at all. In the `null` case every
+ * refusing entry counts as taller: a proven candidate always has a named rung,
+ * so it would have become the tallest final rung, and with it Best.
+ *
+ * Entries are compared by rung floor only; at most one candidate exists per
+ * rung, so the tallest refusing entry is unique and the result does not depend
+ * on input order.
+ */
+export function deriveClearHlsProofRefusals(
+  entries: readonly ClearHlsProofRefusalEntry[],
+  bestRungMinHeight: number | null,
+): ClearHlsProofRefusals {
+  const presets: Record<string, ClearHlsProofRefusalCode> = {};
+  let tallest: ClearHlsProofRefusalEntry | null = null;
+  for (const entry of entries) {
+    if (entry.refusal === null) continue;
+    presets[entry.presetId] = entry.refusal;
+    if (bestRungMinHeight !== null && entry.rungMinHeight <= bestRungMinHeight) continue;
+    if (tallest === null || entry.rungMinHeight > tallest.rungMinHeight) tallest = entry;
+  }
+  if (tallest === null && Object.keys(presets).length === 0) return NO_CLEAR_HLS_PROOF_REFUSALS;
+  return Object.freeze({
+    best: tallest === null ? null : tallest.refusal,
+    presets: Object.freeze(presets),
+  });
+}
+
+function isRefusalCode(value: unknown): value is ClearHlsProofRefusalCode {
+  return typeof value === "string" && (CLEAR_HLS_PROOF_REFUSAL_CODES as readonly string[]).includes(value);
+}
+
+/** One OWN DATA property, read without invoking an accessor, or `undefined`. */
+function ownDataValue(holder: object, key: string): unknown {
+  const descriptor = Object.getOwnPropertyDescriptor(holder, key);
+  return descriptor !== undefined && "value" in descriptor ? descriptor.value : undefined;
+}
+
+/**
+ * The refusal a requested generic preset receives from one analysis's record,
+ * or `null` when the request may proceed to the ordinary family decision.
+ *
+ * `undefined` means no proof ran — the direct strategy, or an analysis with no
+ * proof candidate — and refuses nothing. A record that is present but not the
+ * closed shape is a composition fault and refuses with PROCESSING_FAILED rather
+ * than being read past: an unreadable refusal must not become a permission.
+ */
+export function clearHlsProofRefusalFor(
+  refusals: unknown,
+  requestedFormatId: string,
+): ClearHlsProofRefusalCode | null {
+  if (refusals === undefined) return null;
+  if (typeof refusals !== "object" || refusals === null) return "PROCESSING_FAILED";
+  const best = ownDataValue(refusals, "best");
+  const presets = ownDataValue(refusals, "presets");
+  if (best !== null && !isRefusalCode(best)) return "PROCESSING_FAILED";
+  if (typeof presets !== "object" || presets === null) return "PROCESSING_FAILED";
+
+  if (requestedFormatId === "preset:best") return best;
+  if (!Object.hasOwn(presets, requestedFormatId)) return null;
+  const code = ownDataValue(presets, requestedFormatId);
+  return isRefusalCode(code) ? code : "PROCESSING_FAILED";
 }
