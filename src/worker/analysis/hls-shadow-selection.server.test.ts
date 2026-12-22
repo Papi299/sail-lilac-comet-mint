@@ -985,11 +985,34 @@ describe("HLS-5/HLS-7 structure: analysis produces the channel, the planner alon
    *     segment, and no media byte, can be requested during analysis;
    *   - yt-dlp analysis itself stays metadata-only (its argv is pinned
    *     elsewhere: `--skip-download`, no FFmpeg location).
+   *
+   * VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001
+   * narrows it ONCE more, in the same way: a muxed rendition whose metadata
+   * leaves audio unknown must be proven from its own media before it is
+   * advertised, so analysis may also perform the bounded FIRST-RESOURCE proof —
+   * one media playlist and one bounded first resource per proven candidate,
+   * and nothing else:
+   *
+   *   - its one further network-capable HLS edge is `proveMuxedHlsAudio`, from
+   *     the first-resource proof seam;
+   *   - that seam requests the media playlist only through HLS-2's own
+   *     preflight, and the first resource only through ONE `safeGet` call site
+   *     whose redirect ceiling is the stricter of HLS-3's per-fragment ceiling
+   *     and the application policy;
+   *   - it probes only through the local-only packet-counting ffprobe and
+   *     writes only its own private scratch (`mkdtemp`, `open`, `rm`);
+   *   - it reaches no fragment acquisition, processing or execution primitive,
+   *     no FFmpeg, no yt-dlp and no subprocess of its own — so no segment
+   *     beyond the first, and no media byte beyond the proof's caps, can be
+   *     requested during analysis.
+   *
+   * The master-proof pins below are unchanged.
    */
-  it("performs no media-playlist, map or segment fetch during analysis: only the bounded master proof", () => {
+  it("performs no media fetch during analysis beyond the bounded master proof and the bounded first-resource proof", () => {
     const source = read("src/worker/analysis/ytdlp-analysis.server.ts");
     const code = source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|[^:])\/\/.*$/gm, "$1");
-    assert.ok(code.includes("proveSeparateHlsAudioPairs"), "positive control: the one proof call");
+    assert.ok(code.includes("proveSeparateHlsAudioPairs"), "positive control: the master proof call");
+    assert.ok(code.includes("proveMuxedHlsAudio"), "positive control: the first-resource proof call");
     for (const forbidden of ["safeGet", "safeHttpRequest", "lookupHost", "fetch(", "node:http", "node:dns"]) {
       assert.equal(source.includes(forbidden), false, `analysis must not call ${forbidden} itself`);
     }
@@ -998,6 +1021,7 @@ describe("HLS-5/HLS-7 structure: analysis produces the channel, the planner alon
       .filter((specifier) => specifier.includes("/hls/"));
     assert.deepEqual(hlsImports.sort(), [
       "../hls/hls-master-pairing.server.ts",
+      "../hls/hls-muxed-audio-proof.server.ts",
       "../hls/hls-separate-audio-selection.ts",
       "../hls/hls-source-selection.ts",
     ]);
@@ -1022,6 +1046,78 @@ describe("HLS-5/HLS-7 structure: analysis produces the channel, the planner alon
       "node:fs",
     ]) {
       assert.equal(seamCode.includes(forbidden), false, `the master seam must not reach ${forbidden}`);
+    }
+
+    // The first-resource proof seam.
+    const proof = read("src/worker/hls/hls-muxed-audio-proof.server.ts");
+    const proofCode = proof.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|[^:])\/\/.*$/gm, "$1");
+    assert.ok(proofCode.includes("export async function proveMuxedHlsAudio"), "positive control: the seam");
+    const proofImports = [...proofCode.matchAll(/^import[^;]*?from\s+"([^"]+)"/gm)].map((m) => m[1]!);
+    assert.deepEqual(proofImports, [
+      "node:fs/promises",
+      "node:path",
+      "@/lib/config",
+      "@/lib/errors",
+      "@/lib/security/safe-http.server",
+      "@/services/processing/ffprobe.server",
+      "@/services/temp/files.server",
+      "./hls-media-playlist.ts",
+      "./hls-preflight.server.ts",
+      "./hls-source-selection.ts",
+    ]);
+    assert.match(proofCode, /^import \{ mkdtemp, open, rm, type FileHandle \} from "node:fs\/promises";$/m);
+    assert.match(proofCode, /^import type \{ ClearHlsPlaylistRejection \} from "\.\/hls-media-playlist\.ts";$/m);
+    assert.match(proofCode, /^import type \{ ClearHlsProofRefusalCode \} from "\.\/hls-source-selection\.ts";$/m);
+    // Exactly ONE request site of its own, with the redirect ceiling below.
+    assert.equal([...proofCode.matchAll(/\bsafeGet\(/g)].length, 1);
+    assert.match(
+      proofCode,
+      /safeGet\(url, \{ signal: opts\.signal, timeoutMs: opts\.timeoutMs, maxRedirects: opts\.maxRedirects \}\)/,
+    );
+    assert.equal([...proofCode.matchAll(/maxRedirects: redirectCeiling\(\)/g)].length, 1);
+    assert.match(
+      proofCode,
+      /return Math\.min\(MUXED_AUDIO_PROOF_MAX_REDIRECTS, Math\.floor\(config\.maxRedirects\)\);/,
+    );
+    // The media playlist only through HLS-2's own preflight; one probe kind.
+    assert.ok(proofCode.includes("preflight: deps.preflight ?? preflightClearHlsMediaPlaylist"));
+    assert.ok(proofCode.includes("probe: deps.probe ?? probeLocalMediaWithPacketCounts"));
+    // Private scratch only: one directory, one exclusive file, one removal.
+    assert.equal([...proofCode.matchAll(/\bmkdtemp\(/g)].length, 1);
+    assert.equal([...proofCode.matchAll(/\bopen\(inputPath, "wx", 0o600\)/g)].length, 1);
+    assert.equal([...proofCode.matchAll(/\brm\(/g)].length, 1);
+    for (const forbidden of [
+      "safeHttpRequest",
+      "safeHead",
+      "lookupHost",
+      "fetch(",
+      "node:http",
+      "node:https",
+      "node:net",
+      "node:dns",
+      "node:child_process",
+      "hls-fragment-acquisition",
+      "hls-processing",
+      "hls-execution",
+      "hls-master-",
+      "hls-separate-audio",
+      "acquireClearHls",
+      "processClearHls",
+      "probeLocalMedia(",
+      "probeLocalMediaWithStartTime",
+      "ffmpeg",
+      "runProcess",
+      "process-runner",
+      "spawn",
+      "yt-dlp",
+      "yt_dlp",
+      "writeFile",
+      "appendFile",
+      "createWriteStream",
+      "console.",
+      "process.env",
+    ]) {
+      assert.equal(proofCode.includes(forbidden), false, `the first-resource seam must not reach ${forbidden}`);
     }
   });
 

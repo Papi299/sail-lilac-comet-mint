@@ -1184,6 +1184,18 @@ describe("clear-HLS playlist parser: the module is inert", () => {
     // (5) `hls-separate-audio-execution.server`: the separate-audio
     //     orchestration seam, named by the JobExecutor alone, exactly as (2).
     //
+    // VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001
+    // adds ONE more, as narrow as (4):
+    //
+    // (6) `hls-muxed-audio-proof.server`: the bounded first-resource proof
+    //     seam, named by generic ANALYSIS alone. It requests one media playlist
+    //     through HLS-2's own preflight and one bounded first resource through
+    //     the safe-HTTP client, probes it with the local-only ffprobe, and
+    //     imports no acquisition, processing or execution primitive — pinned in
+    //     `hls-muxed-audio-proof.server.test.ts`. Its refusal VOCABULARY lives
+    //     in `hls-source-selection` (1), so the router and the planner gain no
+    //     new edge: the router names that vocabulary's refusal TYPE only.
+    //
     // The master PARSER, `hls-master-playlist`, gets no exception: only its
     // sibling, the pairing seam, may name it.
     //
@@ -1203,6 +1215,7 @@ describe("clear-HLS playlist parser: the module is inert", () => {
     assert.ok(dormantModules.includes("hls-master-pairing.server"));
     assert.ok(dormantModules.includes("hls-separate-audio-selection"));
     assert.ok(dormantModules.includes("hls-separate-audio-execution.server"));
+    assert.ok(dormantModules.includes("hls-muxed-audio-proof.server"));
 
     /** stem -> the only production modules permitted to name it. */
     const ALLOWED_IMPORTERS = new Map<string, ReadonlySet<string>>([
@@ -1225,6 +1238,7 @@ describe("clear-HLS playlist parser: the module is inert", () => {
       ],
       ["hls-master-pairing.server", new Set(["src/worker/analysis/ytdlp-analysis.server.ts"])],
       ["hls-separate-audio-execution.server", new Set(["src/worker/execution/job-executor.server.ts"])],
+      ["hls-muxed-audio-proof.server", new Set(["src/worker/analysis/ytdlp-analysis.server.ts"])],
     ]);
 
     for (const file of productionSourceFiles()) {
@@ -1268,6 +1282,19 @@ describe("clear-HLS playlist parser: the module is inert", () => {
       /import type \{ ClearHlsSeparateAudioSelections \} from "\.\.\/hls\/hls-separate-audio-selection\.ts";/,
       "the planner's separate-audio edge must be type-only",
     );
+    assert.match(
+      readFileSync(join(ROOT, "src/worker/analysis/media-analyzer.server.ts"), "utf8"),
+      /import type \{ ClearHlsProofRefusals \} from "\.\.\/hls\/hls-source-selection\.ts";/,
+      "the router's proof-refusal edge must be type-only",
+    );
+    // The router names the source-selection vocabulary through type-only
+    // imports and nothing else: no value import of it at all.
+    const routerSource = readFileSync(join(ROOT, "src/worker/analysis/media-analyzer.server.ts"), "utf8");
+    const routerHlsImports = [...routerSource.matchAll(/^import([^;]*?)from\s+"([^"]*\/hls\/[^"]+)";/gms)];
+    assert.ok(routerHlsImports.length >= 3);
+    for (const [, clause] of routerHlsImports) {
+      assert.match(clause!, /^\s*type\s/, "every router edge into src/worker/hls/ must be type-only");
+    }
   });
 
   it("lives in a Worker-private location, not a shared or browser one", () => {

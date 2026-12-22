@@ -1744,6 +1744,13 @@ export class JobExecutor {
       timeoutMs: this.stageTimeLimits.processingMs,
       maxOutputBytes: this.genericLimits.maxFileSizeBytes,
       signal,
+      // A proof-admitted rendition's output requirement — its rung and the
+      // existing duration limit — re-established by HLS-4 from the produced
+      // output itself (VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-
+      // IMPLEMENTATION-001). Absent for every declared-audio rendition.
+      ...(plan.source.outputRequirement === undefined
+        ? {}
+        : { outputRequirement: plan.source.outputRequirement }),
     });
 
     // The delivered artifact must be the remux's OWN output. Read through

@@ -40,14 +40,30 @@ import {
   CLEAR_HLS_SHADOW_BEST_PRESET_ID,
   CLEAR_HLS_SHADOW_PRESET_ID_PATTERN,
   acceptClearHlsPlaylistUrl,
+  clearHlsHeightMeetsRequirement,
   hasClearHlsPublicPresetFacts,
   isClearHlsShadowProtocol,
   placeClearHlsShadowCandidates,
   projectClearHlsPlacements,
+  sameClearHlsOutputRequirement,
+  snapshotClearHlsOutputRequirement,
+  NO_CLEAR_HLS_PROOF_REFUSALS,
+  deriveClearHlsProofRefusals,
   type ClearHlsMediaPlaylistSelections,
+  type ClearHlsProofRefusalEntry,
+  type ClearHlsProofRefusals,
   type ClearHlsShadowCandidate,
   type ClearHlsShadowPlacements,
 } from "../hls/hls-source-selection.ts";
+import {
+  conflictingResolutionClaimsOutcome,
+  muxedAudioProofRefusalCode,
+  proveMuxedHlsAudio,
+  scratchCleanupFailureOutcome,
+  type MuxedAudioProofCandidate,
+  type MuxedAudioProofOutcome,
+  type MuxedAudioProofResult,
+} from "../hls/hls-muxed-audio-proof.server.ts";
 import {
   placeClearHlsSeparateAudioPairs,
   projectClearHlsSeparateAudioPlacements,
@@ -1952,6 +1968,14 @@ export function assertGenericPresetBuild(
       const selection = hlsSelections[preset.id];
       if (selection === undefined || !Object.isFrozen(selection)) fail();
       if (acceptClearHlsPlaylistUrl(selection!.playlistUrl) !== selection!.playlistUrl) fail();
+      // (VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001)
+      // A proof-admitted selection carries a valid output requirement, and its
+      // own claimed height is on that requirement's rung.
+      if (Object.hasOwn(selection!, "outputRequirement")) {
+        const requirement = snapshotClearHlsOutputRequirement(selection!.outputRequirement);
+        const height = selection!.height;
+        if (requirement === null || height === null || !clearHlsHeightMeetsRequirement(height, requirement)) fail();
+      }
       continue;
     }
 
@@ -2080,6 +2104,7 @@ export function assertGenericPresetBuild(
       const best = hlsSelections[CLEAR_HLS_SHADOW_BEST_PRESET_ID]!;
       const rung = hlsSelections[topRung.id]!;
       if (best.playlistUrl !== rung.playlistUrl || best.height !== rung.height) fail();
+      if (!sameClearHlsOutputRequirement(best.outputRequirement, rung.outputRequirement)) fail();
     }
     // The same rule for the separate-audio family: `preset:best` is the very
     // pair behind the tallest rung, or not separate-audio at all.
@@ -2457,6 +2482,25 @@ function clearHlsShadowCandidate(
   index: number,
   limits: { readonly maxFileSizeBytes: number },
 ): ClearHlsShadowCandidate | null {
+  const rendition = clearHlsShadowRendition(raw, index, limits);
+  if (rendition === null) return null;
+  if (rendition.observed.audio !== "present") return null;
+  return { playlistUrl: rendition.playlistUrl, height: rendition.observed.height, index };
+}
+
+/**
+ * Every clear-HLS admission gate EXCEPT the audio gate — PROTOCOL, VIDEO (with
+ * the `video_ext: "none"` contradiction), SIZE and URL, exactly as documented
+ * on `clearHlsShadowCandidate` — shared by that function and by the muxed-audio
+ * proof candidate screen, so the two can never apply different gates
+ * (VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001).
+ * Every gate is a pure predicate, so their order changes nothing.
+ */
+function clearHlsShadowRendition(
+  raw: RawFormat,
+  index: number,
+  limits: { readonly maxFileSizeBytes: number },
+): { readonly observed: ObservedVideoRendition; readonly playlistUrl: string } | null {
   if (!isClearHlsShadowProtocol(raw.protocol)) return null;
 
   const observed = observeVideoRendition(raw, index);
@@ -2464,7 +2508,6 @@ function clearHlsShadowCandidate(
   if (observed.videoEvidence === "codec" && normalizeExtField(raw.video_ext) === "none") {
     return null;
   }
-  if (observed.audio !== "present") return null;
 
   const size = knownFileSize(raw);
   if (size !== null && size > limits.maxFileSizeBytes) return null;
@@ -2472,7 +2515,55 @@ function clearHlsShadowCandidate(
   const playlistUrl = acceptClearHlsPlaylistUrl(raw.url);
   if (playlistUrl === null) return null;
 
-  return { playlistUrl, height: observed.height, index };
+  return { observed, playlistUrl };
+}
+
+// ── Muxed clear-HLS with UNKNOWN audio: the first-resource proof's candidates ─
+// VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001
+
+/**
+ * Judges ONE raw format as a candidate for the bounded first-resource proof
+ * (`hls-muxed-audio-proof.server.ts`). A metadata screen only — nothing is
+ * fetched here, and a candidate is not eligible for anything until the proof
+ * returns PROVEN for it:
+ *
+ *   SHADOW GATES  every `clearHlsShadowCandidate` gate except audio
+ *                 (`clearHlsShadowRendition`): `m3u8_native`, established
+ *                 video with no `video_ext: "none"` contradiction, the size
+ *                 gate, and the static playlist-URL acceptance;
+ *   AUDIO         UNKNOWN. Declared-present rows are the existing muxed path
+ *                 and declared-absent rows the separate-audio family's; both
+ *                 are untouched;
+ *   PROTECTION    not marked possibly protected (`has_drm` exactly `true` or
+ *                 `"maybe"`). HLS-1 independently refuses every encrypted
+ *                 playlist before any segment is requested;
+ *   RUNG          a declared height that falls on a named rung. The proof's
+ *                 rung check needs a claim to check, so an unknown height can
+ *                 fill nothing.
+ */
+function muxedHlsProofCandidate(
+  raw: RawFormat,
+  index: number,
+  limits: { readonly maxFileSizeBytes: number },
+): { readonly index: number; readonly playlistUrl: string; readonly height: number; readonly presetId: string } | null {
+  const rendition = clearHlsShadowRendition(raw, index, limits);
+  if (rendition === null) return null;
+  if (rendition.observed.audio !== "unknown") return null;
+  if (raw.has_drm === true || raw.has_drm === "maybe") return null;
+  const height = rendition.observed.height;
+  const presetId = rungFor(height);
+  if (height === null || presetId === null) return null;
+  return { index, playlistUrl: rendition.playlistUrl, height, presetId };
+}
+
+/** One rung's bounds on the application ladder: its floor and the next taller floor. */
+function rungBounds(presetId: string): { readonly minHeight: number; readonly maxHeightExclusive: number | null } | null {
+  const at = RESOLUTION_STEPS.findIndex((step) => step.id === presetId);
+  if (at < 0) return null;
+  return {
+    minHeight: RESOLUTION_STEPS[at]!.minHeight,
+    maxHeightExclusive: at === 0 ? null : RESOLUTION_STEPS[at - 1]!.minHeight,
+  };
 }
 
 // ── Separate-audio clear-HLS admission (HLS-SEPARATE-AUDIO-PAIRING-IMPLEMENTATION-001)
@@ -2595,6 +2686,12 @@ type GenericVideoOwnership = {
   readonly deliverableHlsIndexes: ReadonlySet<number>;
   readonly provenSeparateIndexes: ReadonlySet<number>;
   readonly deliverableSeparateIndexes: ReadonlySet<number>;
+  /**
+   * (VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001)
+   * The floor of the TALLEST final named rung — the rung `preset:best` resolves
+   * to — or `null` when the final ladder has no named rung.
+   */
+  readonly bestRungMinHeight: number | null;
 };
 
 /** Proven separate-audio pairs placed on the ladder, and every proven row's index. */
@@ -2691,6 +2788,8 @@ function composeGenericVideoOwnership(
     deliverableHlsIndexes: new Set<number>(),
     provenSeparateIndexes: opts.ffmpegAvailable ? separate.provenIndexes : new Set<number>(),
     deliverableSeparateIndexes: new Set<number>(),
+    bestRungMinHeight:
+      RESOLUTION_STEPS.find((step) => construction.presets.some((p) => p.id === step.id))?.minHeight ?? null,
   };
   if (
     !opts.ffmpegAvailable ||
@@ -2798,6 +2897,7 @@ function composeGenericVideoOwnership(
     deliverableHlsIndexes: new Set(Object.values(hlsOwned).map((c) => c.index)),
     provenSeparateIndexes: separate.provenIndexes,
     deliverableSeparateIndexes: new Set(Object.values(separateOwned).map((c) => c.index)),
+    bestRungMinHeight: tallest === null ? null : tallest.step.minHeight,
   };
 }
 
@@ -2820,6 +2920,8 @@ type GenericFormatPlan = {
   readonly candidates: readonly Candidate[];
   readonly construction: GenericPresetConstruction;
   readonly hasProvenAudioOnly: boolean;
+  /** Every declared-audio muxed clear-HLS candidate, before placement. */
+  readonly hlsCandidates: readonly ClearHlsShadowCandidate[];
   readonly hlsPlacements: ClearHlsShadowPlacements;
   readonly admittedHlsIndexes: ReadonlySet<number>;
   /**
@@ -2883,30 +2985,18 @@ function planGenericFormats(formats: readonly RawFormat[], opts: GenericFormatOp
     candidates,
     construction,
     hasProvenAudioOnly,
+    hlsCandidates: Object.freeze(hlsCandidates),
     hlsPlacements,
     admittedHlsIndexes,
     separateHlsCandidates: Object.freeze(separateHlsCandidates),
   };
 }
 
-/**
- * The second half: compose the final ladder with whatever pairs the master
- * proof established, then read the inventory off it. Pure.
- *
- * A proven pair is admitted only for a candidate THIS plan offered — same
- * upstream index, same video playlist — so nothing else can inject a pair.
- */
-function completeGenericFormats(
+/** The proven separate-audio pairs a plan admits: only for candidates IT offered. */
+function admittedSeparatePairs(
   plan: GenericFormatPlan,
   provenPairs: readonly SeparateHlsProvenPair[],
-): {
-  readonly candidates: readonly Candidate[];
-  readonly build: GenericPresetBuild;
-  readonly inventory: RenditionInventory;
-  readonly hlsSelections: ClearHlsMediaPlaylistSelections;
-  readonly separateHlsSelections: ClearHlsSeparateAudioSelections;
-} {
-  const { formats, opts, evaluations, construction, hasProvenAudioOnly } = plan;
+): ClearHlsSeparateAudioCandidate[] {
   const offered = new Map(plan.separateHlsCandidates.map((c) => [c.index, c] as const));
   const proven: ClearHlsSeparateAudioCandidate[] = [];
   for (const pair of provenPairs) {
@@ -2922,11 +3012,244 @@ function completeGenericFormats(
       }),
     );
   }
+  return proven;
+}
+
+/**
+ * VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001: what
+ * one document offers the bounded first-resource proof. Pure; no I/O.
+ *
+ * Runs AFTER the separate-audio master proof, because a proof may only fill a
+ * rung that every other family leaves EMPTY: the composition it is measured
+ * against is progressive, then declared-audio muxed clear HLS, then the
+ * separate-audio pairs the master proof established. A proof never competes
+ * with any of them, and a document they already serve gains no request.
+ *
+ *   ONE PER RUNG  each empty rung's candidate is its placement winner — the
+ *                 HIGHEST upstream index, PR #133's rule. Other rows on the
+ *                 rung are never inspected;
+ *   TALLEST FIRST the offer is ordered by rung, tallest first; the proof
+ *                 itself enforces the per-analysis cap;
+ *   ONE URL, ONE CLAIM
+ *                 when ANY other row of the document reports the same accepted
+ *                 playlist URL with a different rung claim — another rung, an
+ *                 unknown height, or no video at all — the rung's candidate is
+ *                 INELIGIBLE `conflicting_resolution_claims`, with no request.
+ *                 One playlist's evidence can never stand for contradictory
+ *                 resolution claims.
+ *
+ * Without Worker FFmpeg nothing is offered: no muxed clear-HLS preset could be
+ * advertised anyway.
+ */
+function planMuxedHlsProof(
+  plan: GenericFormatPlan,
+  provenPairs: readonly SeparateHlsProvenPair[],
+): {
+  readonly offered: readonly MuxedAudioProofCandidate[];
+  readonly conflicting: readonly MuxedAudioProofCandidate[];
+} {
+  const none = { offered: Object.freeze([]), conflicting: Object.freeze([]) };
+  if (!plan.opts.ffmpegAvailable) return none;
+
+  const proven = admittedSeparatePairs(plan, provenPairs);
+  const base = composeGenericVideoOwnership(
+    plan.construction,
+    plan.hlsPlacements,
+    plan.admittedHlsIndexes,
+    {
+      placements: placeClearHlsSeparateAudioPairs(proven, RESOLUTION_STEPS),
+      provenIndexes: new Set(proven.map((pair) => pair.index)),
+    },
+    plan.opts,
+  );
+  const owned = new Set(base.presets.map((p) => p.id));
+
+  const winners = new Map<string, MuxedAudioProofCandidate>();
+  plan.formats.forEach((raw, index) => {
+    const candidate = muxedHlsProofCandidate(raw, index, plan.opts);
+    if (candidate === null || owned.has(candidate.presetId)) return;
+    const previous = winners.get(candidate.presetId);
+    if (previous === undefined || index > previous.index) winners.set(candidate.presetId, Object.freeze(candidate));
+  });
+  if (winners.size === 0) return none;
+
+  // The rung claims every row of the document makes for each accepted URL.
+  const claims = new Map<string, Set<string | null>>();
+  plan.formats.forEach((raw, index) => {
+    const url = acceptClearHlsPlaylistUrl(raw.url);
+    if (url === null) return;
+    const observed = observeVideoRendition(raw, index);
+    const claim = observed === null ? null : rungFor(observed.height);
+    const set = claims.get(url) ?? new Set<string | null>();
+    set.add(claim);
+    claims.set(url, set);
+  });
+
+  const offered: MuxedAudioProofCandidate[] = [];
+  const conflicting: MuxedAudioProofCandidate[] = [];
+  for (const step of RESOLUTION_STEPS) {
+    const candidate = winners.get(step.id);
+    if (candidate === undefined) continue;
+    const set = claims.get(candidate.playlistUrl);
+    if (set === undefined || set.size !== 1 || !set.has(candidate.presetId)) conflicting.push(candidate);
+    else offered.push(candidate);
+  }
+  return { offered: Object.freeze(offered), conflicting: Object.freeze(conflicting) };
+}
+
+/**
+ * The muxed-audio proof as one document's analysis ran it, for the second half
+ * of the pass: what `planMuxedHlsProof` offered and classified, the prover's
+ * `results` for the offered candidates, and the analysis's EXISTING
+ * maximum-duration limit, carried into every admitted rendition's output
+ * requirement.
+ */
+type MuxedHlsProofReport = {
+  readonly offered: readonly MuxedAudioProofCandidate[];
+  readonly conflicting: readonly MuxedAudioProofCandidate[];
+  readonly results: readonly MuxedAudioProofResult[];
+  readonly maxVideoDurationSeconds: number;
+};
+
+/**
+ * Settles one analysis's muxed-audio proof: which candidates become clear-HLS
+ * candidates, and the refusal entry every planned candidate contributes. Pure.
+ *
+ * ONLY A SUCCESSFUL PROOF ESTABLISHES ELIGIBILITY, and only for the candidate
+ * it was run for:
+ *
+ *   IDENTITY   a result counts only when its `candidate` IS one of the objects
+ *              this analysis offered — reference identity, not field equality —
+ *              so a result can never be transplanted onto another candidate,
+ *              another rung or another document;
+ *   DOCUMENT   the offered candidate is re-derived from THIS document's own row
+ *              at its index, under the same gates, and must agree in every
+ *              field: URL, height and rung claim;
+ *   RUNG       the proof's measured coded height falls on the claimed rung (the
+ *              proof's own decision, re-checked);
+ *   ONE ANSWER an offered candidate with no result, or with more than one, is a
+ *              composition fault: it is not admitted, and it refuses as a LOCAL
+ *              failure, so a fault can never pass for a deterministic outcome;
+ *   CLEAN      a result whose accounting does not report its scratch removed is
+ *              a LOCAL failure whatever it claims (F1 of
+ *              VIDEOFETCH-PR134-PROOF-FAILURE-PATH-REMEDIATION-001). The prover
+ *              already reports it so; this keeps the rule at the boundary.
+ *
+ * A conflicting candidate is INELIGIBLE `conflicting_resolution_claims` — no
+ * request was ever made for it. Every admitted candidate carries its rung's
+ * bounds and the existing duration limit as its output requirement.
+ */
+function settleMuxedHlsProof(
+  plan: GenericFormatPlan,
+  report: MuxedHlsProofReport,
+): { readonly admitted: readonly ClearHlsShadowCandidate[]; readonly entries: readonly ClearHlsProofRefusalEntry[] } {
+  const admitted: ClearHlsShadowCandidate[] = [];
+  const entries: ClearHlsProofRefusalEntry[] = [];
+  const entry = (candidate: MuxedAudioProofCandidate, outcome: MuxedAudioProofOutcome | null) => {
+    const bounds = rungBounds(candidate.presetId);
+    if (bounds === null) return;
+    entries.push(
+      Object.freeze({
+        presetId: candidate.presetId,
+        rungMinHeight: bounds.minHeight,
+        refusal: outcome === null ? "PROCESSING_FAILED" : muxedAudioProofRefusalCode(outcome),
+      }),
+    );
+  };
+
+  for (const candidate of report.conflicting) entry(candidate, conflictingResolutionClaimsOutcome());
+
+  for (const candidate of report.offered) {
+    const answers = report.results.filter((result) => result.candidate === candidate);
+    if (answers.length !== 1) {
+      entry(candidate, null);
+      continue;
+    }
+    if (answers[0]!.accounting.scratchRemoved !== true) {
+      entry(candidate, scratchCleanupFailureOutcome());
+      continue;
+    }
+    const outcome = answers[0]!.outcome;
+    if (outcome.status !== "proven") {
+      entry(candidate, outcome);
+      continue;
+    }
+    const row = plan.formats[candidate.index];
+    const fresh = row === undefined ? null : muxedHlsProofCandidate(row, candidate.index, plan.opts);
+    const bounds = rungBounds(candidate.presetId);
+    if (
+      fresh === null ||
+      bounds === null ||
+      fresh.playlistUrl !== candidate.playlistUrl ||
+      fresh.height !== candidate.height ||
+      fresh.presetId !== candidate.presetId ||
+      rungFor(outcome.evidence.codedHeight) !== candidate.presetId
+    ) {
+      entry(candidate, null);
+      continue;
+    }
+    entry(candidate, outcome);
+    admitted.push(
+      Object.freeze({
+        playlistUrl: candidate.playlistUrl,
+        height: candidate.height,
+        index: candidate.index,
+        outputRequirement: Object.freeze({
+          minHeight: bounds.minHeight,
+          maxHeightExclusive: bounds.maxHeightExclusive,
+          maxDurationSeconds: report.maxVideoDurationSeconds,
+        }),
+      }),
+    );
+  }
+  return { admitted: Object.freeze(admitted), entries: Object.freeze(entries) };
+}
+
+/**
+ * The second half: compose the final ladder with whatever pairs the master
+ * proof and renditions the first-resource proof established, then read the
+ * inventory off it. Pure.
+ *
+ * A proven pair is admitted only for a candidate THIS plan offered — same
+ * upstream index, same video playlist — so nothing else can inject a pair; a
+ * proven muxed rendition only as `settleMuxedHlsProof` admits it. Admitted
+ * renditions join the declared-audio muxed candidates in ONE placement by the
+ * same rung boundaries and PR #133 rule, and composition is unchanged: each
+ * sits on a rung every other family left empty, so it can displace nothing.
+ *
+ * `hlsProofRefusals` is derived from the FINAL ownership's Best — see
+ * `deriveClearHlsProofRefusals`.
+ */
+function completeGenericFormats(
+  plan: GenericFormatPlan,
+  provenPairs: readonly SeparateHlsProvenPair[],
+  muxed: MuxedHlsProofReport | null = null,
+): {
+  readonly candidates: readonly Candidate[];
+  readonly build: GenericPresetBuild;
+  readonly inventory: RenditionInventory;
+  readonly hlsSelections: ClearHlsMediaPlaylistSelections;
+  readonly separateHlsSelections: ClearHlsSeparateAudioSelections;
+  readonly hlsProofRefusals: ClearHlsProofRefusals;
+} {
+  const { formats, opts, evaluations, construction, hasProvenAudioOnly } = plan;
+  const proven = admittedSeparatePairs(plan, provenPairs);
+
+  const settled = muxed === null ? null : settleMuxedHlsProof(plan, muxed);
+  const admitted = settled?.admitted ?? [];
+  const hlsPlacements =
+    admitted.length === 0
+      ? plan.hlsPlacements
+      : placeClearHlsShadowCandidates([...plan.hlsCandidates, ...admitted], RESOLUTION_STEPS);
+  const admittedHlsIndexes =
+    admitted.length === 0
+      ? plan.admittedHlsIndexes
+      : new Set([...plan.admittedHlsIndexes, ...admitted.map((c) => c.index)]);
 
   const ownership = composeGenericVideoOwnership(
     construction,
-    plan.hlsPlacements,
-    plan.admittedHlsIndexes,
+    hlsPlacements,
+    admittedHlsIndexes,
     {
       placements: placeClearHlsSeparateAudioPairs(proven, RESOLUTION_STEPS),
       provenIndexes: new Set(proven.map((pair) => pair.index)),
@@ -2954,6 +3277,8 @@ function completeGenericFormats(
     },
     hlsSelections: ownership.hlsSelections,
     separateHlsSelections: ownership.separateHlsSelections,
+    hlsProofRefusals:
+      settled === null ? NO_CLEAR_HLS_PROOF_REFUSALS : deriveClearHlsProofRefusals(settled.entries, ownership.bestRungMinHeight),
   };
 }
 
@@ -3003,7 +3328,13 @@ export function analyzeGenericFormats(
   readonly hlsSelections: ClearHlsMediaPlaylistSelections;
   readonly separateHlsSelections: ClearHlsSeparateAudioSelections;
 } {
-  return completeGenericFormats(planGenericFormats(formats, opts), provenSeparatePairs);
+  // The synchronous, network-free reading runs no first-resource proof, so no
+  // unknown-audio muxed rendition is admitted here.
+  const { candidates, build, inventory, hlsSelections, separateHlsSelections } = completeGenericFormats(
+    planGenericFormats(formats, opts),
+    provenSeparatePairs,
+  );
+  return { candidates, build, inventory, hlsSelections, separateHlsSelections };
 }
 
 /**
@@ -3171,6 +3502,13 @@ export type GenericAnalysisDeps = {
    * master seam. A test seam only, like the three above.
    */
   readonly proveSeparateHlsPairs?: typeof proveSeparateHlsAudioPairs;
+  /**
+   * The bounded first-resource proof of unknown-audio muxed clear HLS
+   * (VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001).
+   * Production: `proveMuxedHlsAudio`, behind the Worker-wide proof slot. A test
+   * seam only, like the four above.
+   */
+  readonly proveMuxedHlsAudio?: typeof proveMuxedHlsAudio;
 };
 
 /**
@@ -3193,17 +3531,27 @@ export type GenericAnalysisDeps = {
  * the final result gives to separate-audio clear HLS — a pair the fetched
  * Master Playlist itself proved. Disjoint from the other two.
  *
+ * `hlsProofRefusals` (VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-
+ * IMPLEMENTATION-001) is the transient-aware refusal record this analysis's
+ * first-resource proofs imply (`deriveClearHlsProofRefusals`). The planner evaluates
+ * it before any family may fulfil a request. Always present on this
+ * analyzer's results; optional in the type, where `undefined` means no proof
+ * ran.
+ *
  * This type is returned by `analyzeGenericMediaInternal` and by nothing else.
  * No private map may cross Worker HTTP, enter `WorkerVideoMetadata`, enter
  * SQLite, reach Vercel or the browser, be logged, or appear in an error — and
  * the two HLS maps additionally may not be persisted or reused across
- * attempts, because a signed playlist URL expires.
+ * attempts, because a signed playlist URL expires. The same holds for the
+ * refusal record and for every proof result behind it: proofs stay private to
+ * the analysis that ran them, and an execution analysis runs its own.
  */
 export type GenericInternalAnalysis = {
   readonly video: WorkerVideoMetadata;
   readonly selections: GenericSourceSelections;
   readonly hlsSelections: ClearHlsMediaPlaylistSelections;
   readonly separateHlsSelections: ClearHlsSeparateAudioSelections;
+  readonly hlsProofRefusals?: ClearHlsProofRefusals;
 };
 
 /**
@@ -3382,10 +3730,43 @@ export async function analyzeGenericMediaInternal(
     }
   }
 
-  const { candidates, build, inventory, hlsSelections, separateHlsSelections } = completeGenericFormats(
-    plan,
-    provenPairs,
-  );
+  // 7. The bounded FIRST-RESOURCE proof of unknown-audio muxed clear HLS
+  //    (VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001),
+  //    and only for the placement winner of a rung that every other family —
+  //    progressive, declared-audio muxed clear HLS and the pairs step 6 just
+  //    proved — leaves EMPTY. It shares this analysis's single deadline (its
+  //    own phase deadline can only shorten it), waits a bounded time for the
+  //    Worker-wide proof slot, requests through HLS-2's preflight and the
+  //    safe-HTTP seam, and probes a bounded first resource with the local-only
+  //    ffprobe. A rendition it cannot prove simply has no preset — the
+  //    analysis itself never fails for it — but a cancelled analysis is still
+  //    cancelled. Every result stays inside this analysis.
+  const muxedOffer = planMuxedHlsProof(plan, provenPairs);
+  let muxed: MuxedHlsProofReport | null = null;
+  if (muxedOffer.offered.length > 0 || muxedOffer.conflicting.length > 0) {
+    const results =
+      muxedOffer.offered.length === 0
+        ? []
+        : await (deps.proveMuxedHlsAudio ?? proveMuxedHlsAudio)({
+            candidates: muxedOffer.offered,
+            analysisDeadlineMs: deadline,
+            clock,
+            rungFor,
+            ...(deps.signal ? { signal: deps.signal } : {}),
+          });
+    if (deps.signal?.aborted) {
+      throw new AppError("PROCESSING_FAILED", "Download was cancelled.");
+    }
+    muxed = {
+      offered: muxedOffer.offered,
+      conflicting: muxedOffer.conflicting,
+      results,
+      maxVideoDurationSeconds: deps.limits.maxVideoDurationSeconds,
+    };
+  }
+
+  const { candidates, build, inventory, hlsSelections, separateHlsSelections, hlsProofRefusals } =
+    completeGenericFormats(plan, provenPairs, muxed);
   const { presets, selections } = build;
 
   // Structural, ownership and shape-aware audio assertions on this module's OWN
@@ -3456,9 +3837,9 @@ export async function analyzeGenericMediaInternal(
 
   // `video` was built by `VideoMetadataSchema.parse`, whose closed schema has
   // no place for any private map, so the public half cannot carry one even by
-  // accident. The three private maps ride beside it and go no further than the
-  // execution analysis that requested them.
-  return { video, selections, hlsSelections, separateHlsSelections };
+  // accident. The three private maps and the refusal record ride beside it and
+  // go no further than the execution analysis that requested them.
+  return { video, selections, hlsSelections, separateHlsSelections, hlsProofRefusals };
 }
 
 /**

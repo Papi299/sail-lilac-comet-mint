@@ -19,6 +19,7 @@ import {
   processClearHlsFmp4ToMp4,
   processClearHlsTsToMp4,
   type ClearHlsProcessedMp4,
+  type ClearHlsProcessingOutputRequirement,
 } from "./hls-processing.server.ts";
 import { observeAcquisitionSettlement, type AcquisitionActivitySink } from "@/services/downloads/acquisition-activity";
 import { withAcquisitionFailureCause, type AcquisitionFailureCause } from "@/services/downloads/acquisition-failure-cause";
@@ -413,6 +414,12 @@ export type ClearHlsProcessingOrder = {
   readonly timeoutMs: number;
   readonly maxOutputBytes: number;
   readonly signal: AbortSignal;
+  /**
+   * VIDEOFETCH-CLEAR-HLS-INCOMPLETE-METADATA-COMPATIBILITY-IMPLEMENTATION-001:
+   * the plan's output requirement, present only for a proof-admitted
+   * rendition, handed to HLS-4 unchanged.
+   */
+  readonly outputRequirement?: ClearHlsProcessingOutputRequirement;
 };
 
 /** One HLS-4 primitive per segment family, injectable as ONE object. */
